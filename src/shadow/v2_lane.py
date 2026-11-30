@@ -290,7 +290,11 @@ class V2ShadowLane:
                 handle.flush()
                 os.fsync(handle.fileno())
 
-    def _reconcile_locked(self, *, repair: bool = True) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    def _reconcile_locked(
+        self, *, repair: bool | None = None
+    ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        if repair is None:
+            repair = not self.anchor_path.exists()
         if repair:
             self._ensure_record_separator()
         records = self._parse_records()

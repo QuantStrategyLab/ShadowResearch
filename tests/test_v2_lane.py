@@ -288,3 +288,23 @@ class V2LaneAnchorMetadataTests(unittest.TestCase):
             lane.anchor_records(ots_bytes)
             self.assertEqual(lane.records_path.read_bytes(), data)
             lane.verify_anchor()
+
+
+class V2LaneSealedBytesTests(unittest.TestCase):
+    def test_read_paths_do_not_mutate_a_sealed_file(self) -> None:
+        from shadow.ots import build_synthetic_ots_fixture
+
+        with tempfile.TemporaryDirectory() as temporary:
+            lane = V2ShadowLane(Path(temporary))
+            envelope, payload = _pair("2026-10-30")
+            lane.append(envelope, payload)
+            data = lane.records_path.read_bytes()[:-1]
+            lane.records_path.write_bytes(data)
+            digest = hashlib.sha256(data).hexdigest()
+            ots_bytes, _ = build_synthetic_ots_fixture(digest)
+            lane.anchor_records(ots_bytes)
+            lane.status()
+            lane.replay()
+            lane.snapshot()
+            self.assertEqual(lane.records_path.read_bytes(), data)
+            lane.verify_anchor()
