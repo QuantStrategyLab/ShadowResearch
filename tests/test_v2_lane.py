@@ -255,3 +255,36 @@ class V2LaneAnchorTests(unittest.TestCase):
             lane.anchor_records(ots_bytes)
             with self.assertRaises(V2LaneError):
                 lane.anchor_records(ots_bytes)
+
+
+class V2LaneAnchorMetadataTests(unittest.TestCase):
+    def test_verify_anchor_rejects_corrupted_metadata(self) -> None:
+        from shadow.ots import build_synthetic_ots_fixture
+
+        with tempfile.TemporaryDirectory() as temporary:
+            lane = V2ShadowLane(Path(temporary))
+            envelope, payload = _pair("2026-10-30")
+            lane.append(envelope, payload)
+            digest = hashlib.sha256(lane.records_path.read_bytes()).hexdigest()
+            ots_bytes, _ = build_synthetic_ots_fixture(digest)
+            anchor = lane.anchor_records(ots_bytes)
+            anchor["record_count"] = 999
+            anchor["last_envelope_sha256"] = "0" * 64
+            lane.anchor_path.write_text(json.dumps(anchor), encoding="utf-8")
+            with self.assertRaises(V2LaneError):
+                lane.verify_anchor()
+
+    def test_anchor_preserves_bytes_without_trailing_newline(self) -> None:
+        from shadow.ots import build_synthetic_ots_fixture
+
+        with tempfile.TemporaryDirectory() as temporary:
+            lane = V2ShadowLane(Path(temporary))
+            envelope, payload = _pair("2026-10-30")
+            lane.append(envelope, payload)
+            data = lane.records_path.read_bytes()[:-1]
+            lane.records_path.write_bytes(data)
+            digest = hashlib.sha256(data).hexdigest()
+            ots_bytes, _ = build_synthetic_ots_fixture(digest)
+            lane.anchor_records(ots_bytes)
+            self.assertEqual(lane.records_path.read_bytes(), data)
+            lane.verify_anchor()

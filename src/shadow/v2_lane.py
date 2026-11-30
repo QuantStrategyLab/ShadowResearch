@@ -290,8 +290,9 @@ class V2ShadowLane:
                 handle.flush()
                 os.fsync(handle.fileno())
 
-    def _reconcile_locked(self) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-        self._ensure_record_separator()
+    def _reconcile_locked(self, *, repair: bool = True) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        if repair:
+            self._ensure_record_separator()
         records = self._parse_records()
         expected = self._expected_head(records)
         head = self._read_head()
@@ -299,8 +300,9 @@ class V2ShadowLane:
             return records, expected
         if self._head_is_prefix(head, records) and int(head.get("count", 0)) < expected["count"]:
             # An interrupted append left durable records behind a stale head.
-            self._write_head(expected)
-            return records, expected
+            if repair:
+                self._write_head(expected)
+                return records, expected
         raise V2LaneError("head does not match the records")
 
     def status(self) -> dict[str, Any]:
@@ -317,7 +319,7 @@ class V2ShadowLane:
         with self._locked():
             if self.anchor_path.exists():
                 raise V2LaneError("lane is already anchored")
-            _, head = self._reconcile_locked()
+            _, head = self._reconcile_locked(repair=False)
             records_bytes = self.records_path.read_bytes()
             digest = hashlib.sha256(records_bytes).hexdigest()
             ok, meta = verify_ots_bytes(ots_bytes, digest)
@@ -337,7 +339,14 @@ class V2ShadowLane:
             }
             temporary_anchor = self.anchor_path.with_suffix(".json.tmp")
             temporary_anchor.write_text(json.dumps(anchor, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+            with temporary_anchor.open("rb") as handle:
+                os.fsync(handle.fileno())
             os.replace(temporary_anchor, self.anchor_path)
+            directory_fd = os.open(self.root, os.O_RDONLY)
+            try:
+                os.fsync(directory_fd)
+            finally:
+                os.close(directory_fd)
             return anchor
 
     def verify_anchor(self) -> dict[str, Any]:
@@ -347,7 +356,12 @@ class V2ShadowLane:
                 raise V2LaneError("lane has no anchor")
             anchor = json.loads(self.anchor_path.read_text(encoding="utf-8"))
             ots_bytes = self.proof_path.read_bytes()
+            records, head = self._reconcile_locked(repair=False)
             digest = hashlib.sha256(self.records_path.read_bytes()).hexdigest()
+            if anchor.get("record_count") != len(records):
+                raise V2LaneError("anchor record count does not match the records")
+            if anchor.get("last_envelope_sha256") != head["last_envelope_sha256"]:
+                raise V2LaneError("anchor last envelope hash does not match the records")
             if anchor.get("records_sha256") != digest:
                 raise V2LaneError("records file no longer matches the anchor")
             if anchor.get("proof_sha256") != hashlib.sha256(ots_bytes).hexdigest():
