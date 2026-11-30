@@ -29,6 +29,7 @@ import re
 from typing import Any, Iterator
 
 from shadow.ledger import sha256_canonical
+from shadow.ots import verify_ots_bytes
 
 ENVELOPE_SCHEMA = "qsl.v2_shadow_envelope.v1"
 PAYLOAD_SCHEMA = "qsl.v2_shadow_candidate.v1"
@@ -145,6 +146,8 @@ class V2ShadowLane:
         self.chain_id = chain_id
         self.records_path = self.root / "records.jsonl"
         self.head_path = self.root / "head.json"
+        self.anchor_path = self.root / "anchor.json"
+        self.proof_path = self.root / "records.jsonl.ots"
         self.lock_path = self.root / "lock"
 
     @classmethod
@@ -305,11 +308,62 @@ class V2ShadowLane:
             _, head = self._reconcile_locked()
             return dict(head)
 
+    def anchor_records(self, ots_bytes: bytes) -> dict[str, Any]:
+        """Verify an OpenTimestamps proof for the current records file and seal the lane.
+
+        The proof must commit to the exact ``records.jsonl`` bytes. An anchored
+        lane refuses further appends; start a new chain for more records.
+        """
+        with self._locked():
+            if self.anchor_path.exists():
+                raise V2LaneError("lane is already anchored")
+            _, head = self._reconcile_locked()
+            records_bytes = self.records_path.read_bytes()
+            digest = hashlib.sha256(records_bytes).hexdigest()
+            ok, meta = verify_ots_bytes(ots_bytes, digest)
+            if not ok:
+                raise V2LaneError(f"OTS proof rejected: {meta}")
+            temporary = self.proof_path.with_suffix(".ots.tmp")
+            temporary.write_bytes(ots_bytes)
+            with temporary.open("rb") as handle:
+                os.fsync(handle.fileno())
+            os.replace(temporary, self.proof_path)
+            anchor = {
+                "schema": "qsl.v2_shadow_anchor.v1",
+                "records_sha256": digest,
+                "proof_sha256": hashlib.sha256(ots_bytes).hexdigest(),
+                "record_count": int(head["count"]),
+                "last_envelope_sha256": head["last_envelope_sha256"],
+            }
+            temporary_anchor = self.anchor_path.with_suffix(".json.tmp")
+            temporary_anchor.write_text(json.dumps(anchor, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+            os.replace(temporary_anchor, self.anchor_path)
+            return anchor
+
+    def verify_anchor(self) -> dict[str, Any]:
+        """Re-verify the stored OTS proof against the current records file."""
+        with self._locked():
+            if not self.anchor_path.exists() or not self.proof_path.exists():
+                raise V2LaneError("lane has no anchor")
+            anchor = json.loads(self.anchor_path.read_text(encoding="utf-8"))
+            ots_bytes = self.proof_path.read_bytes()
+            digest = hashlib.sha256(self.records_path.read_bytes()).hexdigest()
+            if anchor.get("records_sha256") != digest:
+                raise V2LaneError("records file no longer matches the anchor")
+            if anchor.get("proof_sha256") != hashlib.sha256(ots_bytes).hexdigest():
+                raise V2LaneError("OTS proof bytes no longer match the anchor")
+            ok, meta = verify_ots_bytes(ots_bytes, digest)
+            if not ok:
+                raise V2LaneError(f"OTS proof rejected: {meta}")
+            return anchor
+
     def append(self, envelope: Mapping[str, Any], payload: Mapping[str, Any]) -> dict[str, Any]:
         """Append one verified envelope/payload pair and return the new head."""
         verify_envelope(envelope, expected_chain_id=self.chain_id)
         verify_payload(payload, envelope)
         with self._locked():
+            if self.anchor_path.exists():
+                raise V2LaneError("lane is anchored; start a new chain for more records")
             _, head = self._reconcile_locked()
             if envelope["prev_record_sha256"] != head["last_envelope_sha256"]:
                 raise V2LaneError("prev_record_sha256 does not match the current head")

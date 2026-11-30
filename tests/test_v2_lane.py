@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import tempfile
 import unittest
@@ -200,3 +201,57 @@ class V2LaneSeparatorRepairTests(unittest.TestCase):
             second, second_payload = _pair("2026-11-30", prev=first["envelope_sha256"])
             lane.append(second, second_payload)
             self.assertEqual(len(lane.replay()), 2)
+
+
+class V2LaneAnchorTests(unittest.TestCase):
+    def _lane_with_record(self, root: Path) -> V2ShadowLane:
+        lane = V2ShadowLane(root)
+        envelope, payload = _pair("2026-10-30")
+        lane.append(envelope, payload)
+        return lane
+
+    def test_anchor_and_verify(self) -> None:
+        from shadow.ots import build_synthetic_ots_fixture
+
+        with tempfile.TemporaryDirectory() as temporary:
+            lane = self._lane_with_record(Path(temporary))
+            digest = hashlib.sha256(lane.records_path.read_bytes()).hexdigest()
+            ots_bytes, _ = build_synthetic_ots_fixture(digest)
+            anchor = lane.anchor_records(ots_bytes)
+            self.assertEqual(anchor["records_sha256"], digest)
+            self.assertEqual(lane.verify_anchor(), anchor)
+
+    def test_append_after_anchor_is_rejected(self) -> None:
+        from shadow.ots import build_synthetic_ots_fixture
+
+        with tempfile.TemporaryDirectory() as temporary:
+            lane = self._lane_with_record(Path(temporary))
+            digest = hashlib.sha256(lane.records_path.read_bytes()).hexdigest()
+            ots_bytes, _ = build_synthetic_ots_fixture(digest)
+            lane.anchor_records(ots_bytes)
+            second, second_payload = _pair("2026-11-30", prev=lane.status()["last_envelope_sha256"])
+            with self.assertRaises(V2LaneError):
+                lane.append(second, second_payload)
+
+    def test_tampered_proof_is_rejected(self) -> None:
+        from shadow.ots import build_synthetic_ots_fixture
+
+        with tempfile.TemporaryDirectory() as temporary:
+            lane = self._lane_with_record(Path(temporary))
+            digest = hashlib.sha256(lane.records_path.read_bytes()).hexdigest()
+            ots_bytes, _ = build_synthetic_ots_fixture(digest)
+            lane.anchor_records(ots_bytes)
+            lane.proof_path.write_bytes(ots_bytes + b"\x00")
+            with self.assertRaises(V2LaneError):
+                lane.verify_anchor()
+
+    def test_double_anchor_is_rejected(self) -> None:
+        from shadow.ots import build_synthetic_ots_fixture
+
+        with tempfile.TemporaryDirectory() as temporary:
+            lane = self._lane_with_record(Path(temporary))
+            digest = hashlib.sha256(lane.records_path.read_bytes()).hexdigest()
+            ots_bytes, _ = build_synthetic_ots_fixture(digest)
+            lane.anchor_records(ots_bytes)
+            with self.assertRaises(V2LaneError):
+                lane.anchor_records(ots_bytes)

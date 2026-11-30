@@ -27,7 +27,9 @@ PYTHONPATH=src python3 -m shadow.v2_backup restore --backup backup.zip --dest <e
   operator can compare its digest with an independent record.
 - No encryption and no off-site replication; those belong to the operations
   bucket policy.
-- The tool does not anchor OpenTimestamps proofs and does not replace S3
-  acceptance work.
+- The zip covers `records.jsonl` and `head.json` only. Archive `anchor.json`
+  and `records.jsonl.ots` alongside it and run `verify_anchor()` after a
+  restore; the backup tool does not verify OTS proofs.
+- The tool does not replace S3 acceptance work.
 - A restored lane is replayed before the call returns, so a corrupt archive
   cannot be mistaken for a valid restore.
