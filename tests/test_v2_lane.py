@@ -174,3 +174,15 @@ class V2LaneTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class V2LaneSeparatorTests(unittest.TestCase):
+    def test_u2028_inside_payload_does_not_split_the_record(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            lane = V2ShadowLane(Path(temporary))
+            payload = _payload("2026-10-30")
+            payload["note"] = "a\u2028b"
+            payload["record_sha256"] = compute_payload_sha256(payload)
+            envelope = _envelope(payload)
+            lane.append(envelope, payload)
+            self.assertEqual(len(lane.replay()), 1)

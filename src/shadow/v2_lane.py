@@ -185,7 +185,7 @@ class V2ShadowLane:
         previous = GENESIS_PREV
         last_signal_date = ""
         spec_digest = ""
-        for number, line in enumerate(self.records_path.read_text(encoding="utf-8").splitlines(), start=1):
+        for number, line in enumerate(self.records_path.read_text(encoding="utf-8").split("\n"), start=1):
             if not line.strip():
                 continue
             try:
