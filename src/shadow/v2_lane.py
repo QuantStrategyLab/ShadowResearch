@@ -250,7 +250,18 @@ class V2ShadowLane:
             and head.get("spec_digest") == last["spec_digest"]
         )
 
+    def _ensure_record_separator(self) -> None:
+        if not self.records_path.exists():
+            return
+        data = self.records_path.read_bytes()
+        if data and not data.endswith(b"\n"):
+            with self.records_path.open("ab") as handle:
+                handle.write(b"\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+
     def _reconcile_locked(self) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        self._ensure_record_separator()
         records = self._parse_records()
         expected = self._expected_head(records)
         head = self._read_head()

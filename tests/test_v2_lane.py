@@ -186,3 +186,17 @@ class V2LaneSeparatorTests(unittest.TestCase):
             envelope = _envelope(payload)
             lane.append(envelope, payload)
             self.assertEqual(len(lane.replay()), 1)
+
+
+class V2LaneSeparatorRepairTests(unittest.TestCase):
+    def test_missing_trailing_newline_is_repaired_before_append(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            lane = V2ShadowLane(Path(temporary))
+            first, first_payload = _pair("2026-10-30")
+            lane.append(first, first_payload)
+            data = lane.records_path.read_bytes()
+            self.assertTrue(data.endswith(b"\n"))
+            lane.records_path.write_bytes(data[:-1])
+            second, second_payload = _pair("2026-11-30", prev=first["envelope_sha256"])
+            lane.append(second, second_payload)
+            self.assertEqual(len(lane.replay()), 2)
