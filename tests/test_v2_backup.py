@@ -126,3 +126,51 @@ class V2BackupTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class V2BackupChainTests(unittest.TestCase):
+    def test_custom_chain_id_is_backed_up(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            lane = V2ShadowLane(root / "lane", chain_id="shadow-v2-custom")
+            payload = {
+                "schema": PAYLOAD_SCHEMA,
+                "signal_date": "2026-10-30",
+                "target_weights": {"QLD": 0.7, "QUAL": 0.3},
+                "record_sha256": "",
+            }
+            payload["record_sha256"] = compute_payload_sha256(payload)
+            envelope = {
+                "schema": ENVELOPE_SCHEMA,
+                "chain_id": "shadow-v2-custom",
+                "payload_sha256": payload["record_sha256"],
+                "signal_date": "2026-10-30",
+                "spec_digest": "b" * 64,
+                "prev_record_sha256": GENESIS_PREV,
+                "orders_placed": 0,
+                "kelly_applied": False,
+                "clock_started": False,
+            }
+            envelope["envelope_sha256"] = sha256_canonical(envelope)
+            lane.append(envelope, payload)
+            backup = root / "custom.zip"
+            manifest = create_backup(root / "lane", backup)
+            self.assertEqual(manifest["chain_id"], "shadow-v2-custom")
+            verify_backup(backup)
+
+    def test_verify_rejects_spec_digest_mismatch(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            lane_root = root / "lane"
+            lane = V2ShadowLane(lane_root)
+            first, first_payload = _pair("2026-10-30")
+            lane.append(first, first_payload)
+            backup = root / "backup.zip"
+            create_backup(lane_root, backup)
+            with zipfile.ZipFile(backup) as archive:
+                manifest = json.loads(archive.read("manifest.json").decode("utf-8"))
+            manifest["spec_digest"] = "f" * 64
+            tampered = root / "spec.zip"
+            _rewrite_zip(backup, tampered, {"manifest.json": json.dumps(manifest).encode("utf-8")})
+            with self.assertRaises(V2BackupError):
+                verify_backup(tampered)

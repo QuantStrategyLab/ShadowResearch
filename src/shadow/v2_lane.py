@@ -147,6 +147,33 @@ class V2ShadowLane:
         self.head_path = self.root / "head.json"
         self.lock_path = self.root / "lock"
 
+    @classmethod
+    def open(cls, root: str | Path) -> "V2ShadowLane":
+        """Open a lane using the chain id persisted in its head."""
+        candidate = cls(root)
+        if candidate.head_path.exists():
+            try:
+                head = json.loads(candidate.head_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError) as exc:
+                raise V2LaneError("head.json is not readable") from exc
+            chain_id = head.get("chain_id") if isinstance(head, dict) else None
+            if isinstance(chain_id, str) and chain_id:
+                candidate = cls(root, chain_id=chain_id)
+        return candidate
+
+    def snapshot(self) -> dict[str, Any]:
+        """Return records, head, and exact file bytes under one writer lock."""
+        with self._locked():
+            records, head = self._reconcile_locked()
+            records_bytes = self.records_path.read_bytes() if self.records_path.exists() else b""
+            head_bytes = self.head_path.read_bytes() if self.head_path.exists() else b""
+            return {
+                "records": records,
+                "head": dict(head),
+                "records_bytes": records_bytes,
+                "head_bytes": head_bytes,
+            }
+
     @contextmanager
     def _locked(self) -> Iterator[None]:
         self.root.mkdir(parents=True, exist_ok=True)

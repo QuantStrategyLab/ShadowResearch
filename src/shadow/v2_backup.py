@@ -50,10 +50,13 @@ def create_backup(lane_root: str | Path, destination: str | Path, *, now: dateti
     target = Path(destination)
     if target.exists():
         raise V2BackupError("destination already exists")
-    lane = V2ShadowLane(root)
-    records = lane.replay()
-    head = lane.status()
-    files = _read_lane_files(root)
+    lane = V2ShadowLane.open(root)
+    snapshot = lane.snapshot()
+    records = snapshot["records"]
+    head = snapshot["head"]
+    files = {_RECORDS: snapshot["records_bytes"], _HEAD: snapshot["head_bytes"]}
+    if not files[_RECORDS] or not files[_HEAD]:
+        raise V2BackupError("lane root must contain records.jsonl and head.json")
     created_at = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
     manifest = {
         "schema": BACKUP_SCHEMA,
@@ -110,6 +113,10 @@ def verify_backup(path: str | Path) -> dict:
         raise V2BackupError("backup record count does not match the manifest")
     if head["last_envelope_sha256"] != manifest.get("last_envelope_sha256"):
         raise V2BackupError("backup last envelope hash does not match the manifest")
+    if head["spec_digest"] != manifest.get("spec_digest"):
+        raise V2BackupError("backup spec digest does not match the manifest")
+    if head["chain_id"] != manifest.get("chain_id"):
+        raise V2BackupError("backup chain id does not match the manifest")
     return manifest
 
 
