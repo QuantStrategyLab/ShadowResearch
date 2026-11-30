@@ -164,6 +164,12 @@ class V2ShadowLane:
                 candidate = cls(root, chain_id=chain_id)
         return candidate
 
+    def verify_chain(self, *, repair: bool = False) -> dict[str, Any]:
+        """Validate the chain without writing; return the reconstructed head."""
+        with self._locked():
+            _, head = self._reconcile_locked(repair=repair)
+            return dict(head)
+
     def snapshot(self) -> dict[str, Any]:
         """Return records, head, and exact file bytes under one writer lock."""
         with self._locked():
