@@ -132,7 +132,7 @@ def restore_backup(path: str | Path, destination: str | Path) -> dict:
     for name, payload in data.items():
         (target / name).write_bytes(payload)
     lane = V2ShadowLane(target, chain_id=str(manifest["chain_id"]))
-    lane.replay()
+    lane.verify_chain()
     return manifest
 
 

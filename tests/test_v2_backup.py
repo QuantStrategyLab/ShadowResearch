@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import tempfile
 import unittest
@@ -174,3 +175,28 @@ class V2BackupChainTests(unittest.TestCase):
             _rewrite_zip(backup, tampered, {"manifest.json": json.dumps(manifest).encode("utf-8")})
             with self.assertRaises(V2BackupError):
                 verify_backup(tampered)
+
+
+class V2BackupAnchoredBytesTests(unittest.TestCase):
+    def test_restore_preserves_anchored_bytes_without_newline(self) -> None:
+        from shadow.ots import build_synthetic_ots_fixture
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            lane_root = root / "lane"
+            lane = V2ShadowLane(lane_root)
+            first, first_payload = _pair("2026-10-30")
+            lane.append(first, first_payload)
+            data = lane.records_path.read_bytes()[:-1]
+            lane.records_path.write_bytes(data)
+            digest = hashlib.sha256(data).hexdigest()
+            ots_bytes, _ = build_synthetic_ots_fixture(digest)
+            lane.anchor_records(ots_bytes)
+            backup = root / "anchored.zip"
+            create_backup(lane_root, backup)
+            restored = root / "restored"
+            restore_backup(backup, restored)
+            self.assertEqual((restored / "records.jsonl").read_bytes(), data)
+            (restored / "anchor.json").write_bytes(lane.anchor_path.read_bytes())
+            (restored / "records.jsonl.ots").write_bytes(lane.proof_path.read_bytes())
+            V2ShadowLane(restored).verify_anchor()

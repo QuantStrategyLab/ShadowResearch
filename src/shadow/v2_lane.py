@@ -29,6 +29,7 @@ import re
 from typing import Any, Iterator
 
 from shadow.ledger import sha256_canonical
+from shadow.ots import verify_ots_bytes
 
 ENVELOPE_SCHEMA = "qsl.v2_shadow_envelope.v1"
 PAYLOAD_SCHEMA = "qsl.v2_shadow_candidate.v1"
@@ -145,6 +146,8 @@ class V2ShadowLane:
         self.chain_id = chain_id
         self.records_path = self.root / "records.jsonl"
         self.head_path = self.root / "head.json"
+        self.anchor_path = self.root / "anchor.json"
+        self.proof_path = self.root / "records.jsonl.ots"
         self.lock_path = self.root / "lock"
 
     @classmethod
@@ -160,6 +163,12 @@ class V2ShadowLane:
             if isinstance(chain_id, str) and chain_id:
                 candidate = cls(root, chain_id=chain_id)
         return candidate
+
+    def verify_chain(self, *, repair: bool = False) -> dict[str, Any]:
+        """Validate the chain without writing; return the reconstructed head."""
+        with self._locked():
+            _, head = self._reconcile_locked(repair=repair)
+            return dict(head)
 
     def snapshot(self) -> dict[str, Any]:
         """Return records, head, and exact file bytes under one writer lock."""
@@ -287,8 +296,13 @@ class V2ShadowLane:
                 handle.flush()
                 os.fsync(handle.fileno())
 
-    def _reconcile_locked(self) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-        self._ensure_record_separator()
+    def _reconcile_locked(
+        self, *, repair: bool | None = None
+    ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        if repair is None:
+            repair = not self.anchor_path.exists()
+        if repair:
+            self._ensure_record_separator()
         records = self._parse_records()
         expected = self._expected_head(records)
         head = self._read_head()
@@ -296,8 +310,9 @@ class V2ShadowLane:
             return records, expected
         if self._head_is_prefix(head, records) and int(head.get("count", 0)) < expected["count"]:
             # An interrupted append left durable records behind a stale head.
-            self._write_head(expected)
-            return records, expected
+            if repair:
+                self._write_head(expected)
+                return records, expected
         raise V2LaneError("head does not match the records")
 
     def status(self) -> dict[str, Any]:
@@ -305,11 +320,74 @@ class V2ShadowLane:
             _, head = self._reconcile_locked()
             return dict(head)
 
+    def anchor_records(self, ots_bytes: bytes) -> dict[str, Any]:
+        """Verify an OpenTimestamps proof for the current records file and seal the lane.
+
+        The proof must commit to the exact ``records.jsonl`` bytes. An anchored
+        lane refuses further appends; start a new chain for more records.
+        """
+        with self._locked():
+            if self.anchor_path.exists():
+                raise V2LaneError("lane is already anchored")
+            _, head = self._reconcile_locked(repair=False)
+            records_bytes = self.records_path.read_bytes()
+            digest = hashlib.sha256(records_bytes).hexdigest()
+            ok, meta = verify_ots_bytes(ots_bytes, digest)
+            if not ok:
+                raise V2LaneError(f"OTS proof rejected: {meta}")
+            temporary = self.proof_path.with_suffix(".ots.tmp")
+            temporary.write_bytes(ots_bytes)
+            with temporary.open("rb") as handle:
+                os.fsync(handle.fileno())
+            os.replace(temporary, self.proof_path)
+            anchor = {
+                "schema": "qsl.v2_shadow_anchor.v1",
+                "records_sha256": digest,
+                "proof_sha256": hashlib.sha256(ots_bytes).hexdigest(),
+                "record_count": int(head["count"]),
+                "last_envelope_sha256": head["last_envelope_sha256"],
+            }
+            temporary_anchor = self.anchor_path.with_suffix(".json.tmp")
+            temporary_anchor.write_text(json.dumps(anchor, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+            with temporary_anchor.open("rb") as handle:
+                os.fsync(handle.fileno())
+            os.replace(temporary_anchor, self.anchor_path)
+            directory_fd = os.open(self.root, os.O_RDONLY)
+            try:
+                os.fsync(directory_fd)
+            finally:
+                os.close(directory_fd)
+            return anchor
+
+    def verify_anchor(self) -> dict[str, Any]:
+        """Re-verify the stored OTS proof against the current records file."""
+        with self._locked():
+            if not self.anchor_path.exists() or not self.proof_path.exists():
+                raise V2LaneError("lane has no anchor")
+            anchor = json.loads(self.anchor_path.read_text(encoding="utf-8"))
+            ots_bytes = self.proof_path.read_bytes()
+            records, head = self._reconcile_locked(repair=False)
+            digest = hashlib.sha256(self.records_path.read_bytes()).hexdigest()
+            if anchor.get("record_count") != len(records):
+                raise V2LaneError("anchor record count does not match the records")
+            if anchor.get("last_envelope_sha256") != head["last_envelope_sha256"]:
+                raise V2LaneError("anchor last envelope hash does not match the records")
+            if anchor.get("records_sha256") != digest:
+                raise V2LaneError("records file no longer matches the anchor")
+            if anchor.get("proof_sha256") != hashlib.sha256(ots_bytes).hexdigest():
+                raise V2LaneError("OTS proof bytes no longer match the anchor")
+            ok, meta = verify_ots_bytes(ots_bytes, digest)
+            if not ok:
+                raise V2LaneError(f"OTS proof rejected: {meta}")
+            return anchor
+
     def append(self, envelope: Mapping[str, Any], payload: Mapping[str, Any]) -> dict[str, Any]:
         """Append one verified envelope/payload pair and return the new head."""
         verify_envelope(envelope, expected_chain_id=self.chain_id)
         verify_payload(payload, envelope)
         with self._locked():
+            if self.anchor_path.exists():
+                raise V2LaneError("lane is anchored; start a new chain for more records")
             _, head = self._reconcile_locked()
             if envelope["prev_record_sha256"] != head["last_envelope_sha256"]:
                 raise V2LaneError("prev_record_sha256 does not match the current head")

@@ -31,9 +31,23 @@ on append and replay.
   compares it with the records.
 - a single-writer `flock` serializes appends.
 
+## OTS anchoring
+
+`anchor_records(ots_bytes)` verifies an OpenTimestamps proof against the exact
+`records.jsonl` bytes and then **seals** the lane:
+
+- the proof must commit to the file's SHA-256;
+- `anchor.json` stores the records digest, proof digest, record count, and last
+  envelope hash;
+- further appends are refused; start a new chain for more records.
+
+`verify_anchor()` re-hashes the file, the proof bytes, and the proof itself.
+Anchoring is optional and cannot be repeated on the same lane.
+
 ## What it does not do
 
-- No OpenTimestamps anchoring and no trusted-head rotation; those remain S3.
+- No trusted-head rotation or Bitcoin confirmation policy; only offline proof
+  verification is implemented.
 - No 20-session acceptance report.
 - No forward clock: `clock_started=true` is rejected, and the lane never writes
   a clock state of its own.
