@@ -178,18 +178,101 @@ class V2ShadowLane:
             os.fsync(handle.fileno())
         os.replace(temporary, self.head_path)
 
+    def _parse_records(self) -> list[dict[str, Any]]:
+        if not self.records_path.exists():
+            return []
+        records: list[dict[str, Any]] = []
+        previous = GENESIS_PREV
+        last_signal_date = ""
+        spec_digest = ""
+        for number, line in enumerate(self.records_path.read_text(encoding="utf-8").splitlines(), start=1):
+            if not line.strip():
+                continue
+            try:
+                entry = json.loads(line)
+            except json.JSONDecodeError as exc:
+                raise V2LaneError(f"record {number} is not valid JSON") from exc
+            entry_map = _require_mapping(entry, f"record {number}")
+            envelope = _require_mapping(entry_map.get("envelope"), f"record {number} envelope")
+            payload = _require_mapping(entry_map.get("payload"), f"record {number} payload")
+            verify_envelope(envelope, expected_chain_id=self.chain_id)
+            verify_payload(payload, envelope)
+            if envelope["prev_record_sha256"] != previous:
+                raise V2LaneError(f"record {number} breaks the hash chain")
+            if last_signal_date and envelope["signal_date"] <= last_signal_date:
+                raise V2LaneError(f"record {number} signal_date is not increasing")
+            if spec_digest and envelope["spec_digest"] != spec_digest:
+                raise V2LaneError(f"record {number} changes spec_digest")
+            previous = envelope["envelope_sha256"]
+            last_signal_date = envelope["signal_date"]
+            spec_digest = envelope["spec_digest"]
+            records.append({"envelope": dict(envelope), "payload": dict(payload)})
+        return records
+
+    def _expected_head(self, records: list[dict[str, Any]]) -> dict[str, Any]:
+        if not records:
+            return {
+                "chain_id": self.chain_id,
+                "count": 0,
+                "last_envelope_sha256": GENESIS_PREV,
+                "last_signal_date": "",
+                "spec_digest": "",
+            }
+        last = records[-1]["envelope"]
+        return {
+            "chain_id": self.chain_id,
+            "count": len(records),
+            "last_envelope_sha256": last["envelope_sha256"],
+            "last_signal_date": last["signal_date"],
+            "spec_digest": last["spec_digest"],
+        }
+
+    def _head_matches(self, head: Mapping[str, Any], expected: Mapping[str, Any]) -> bool:
+        return (
+            head.get("chain_id") == expected["chain_id"]
+            and int(head.get("count", -1)) == expected["count"]
+            and head.get("last_envelope_sha256") == expected["last_envelope_sha256"]
+            and head.get("last_signal_date") == expected["last_signal_date"]
+            and head.get("spec_digest") == expected["spec_digest"]
+        )
+
+    def _head_is_prefix(self, head: Mapping[str, Any], records: list[dict[str, Any]]) -> bool:
+        count = int(head.get("count", -1))
+        if count == 0:
+            return head.get("chain_id") == self.chain_id and head.get("last_envelope_sha256") == GENESIS_PREV
+        if count > len(records):
+            return False
+        last = records[count - 1]["envelope"]
+        return (
+            head.get("chain_id") == self.chain_id
+            and head.get("last_envelope_sha256") == last["envelope_sha256"]
+            and head.get("last_signal_date") == last["signal_date"]
+            and head.get("spec_digest") == last["spec_digest"]
+        )
+
+    def _reconcile_locked(self) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        records = self._parse_records()
+        expected = self._expected_head(records)
+        head = self._read_head()
+        if self._head_matches(head, expected):
+            return records, expected
+        if self._head_is_prefix(head, records) and int(head.get("count", 0)) < expected["count"]:
+            # An interrupted append left durable records behind a stale head.
+            self._write_head(expected)
+            return records, expected
+        raise V2LaneError("head does not match the records")
+
     def status(self) -> dict[str, Any]:
         with self._locked():
-            return dict(self._read_head())
+            _, head = self._reconcile_locked()
+            return dict(head)
 
     def append(self, envelope: Mapping[str, Any], payload: Mapping[str, Any]) -> dict[str, Any]:
         """Append one verified envelope/payload pair and return the new head."""
         verify_envelope(envelope, expected_chain_id=self.chain_id)
         verify_payload(payload, envelope)
         with self._locked():
-            head = self._read_head()
-            if head["chain_id"] != self.chain_id:
-                raise V2LaneError("head chain_id does not match this lane")
+            _, head = self._reconcile_locked()
             if envelope["prev_record_sha256"] != head["last_envelope_sha256"]:
                 raise V2LaneError("prev_record_sha256 does not match the current head")
             signal_date = envelope["signal_date"]
@@ -219,42 +302,12 @@ class V2ShadowLane:
             return dict(new_head)
 
     def replay(self) -> list[dict[str, Any]]:
-        """Read and verify the whole chain, returning envelope/payload pairs."""
-        if not self.records_path.exists():
-            return []
-        records: list[dict[str, Any]] = []
-        previous = GENESIS_PREV
-        last_signal_date = ""
-        spec_digest = ""
-        for number, line in enumerate(self.records_path.read_text(encoding="utf-8").splitlines(), start=1):
-            if not line.strip():
-                continue
-            try:
-                entry = json.loads(line)
-            except json.JSONDecodeError as exc:
-                raise V2LaneError(f"record {number} is not valid JSON") from exc
-            entry_map = _require_mapping(entry, f"record {number}")
-            envelope = _require_mapping(entry_map.get("envelope"), f"record {number} envelope")
-            payload = _require_mapping(entry_map.get("payload"), f"record {number} payload")
-            verify_envelope(envelope, expected_chain_id=self.chain_id)
-            verify_payload(payload, envelope)
-            if envelope["prev_record_sha256"] != previous:
-                raise V2LaneError(f"record {number} breaks the hash chain")
-            if last_signal_date and envelope["signal_date"] <= last_signal_date:
-                raise V2LaneError(f"record {number} signal_date is not increasing")
-            if spec_digest and envelope["spec_digest"] != spec_digest:
-                raise V2LaneError(f"record {number} changes spec_digest")
-            previous = envelope["envelope_sha256"]
-            last_signal_date = envelope["signal_date"]
-            spec_digest = envelope["spec_digest"]
-            records.append({"envelope": dict(envelope), "payload": dict(payload)})
-        head = self._read_head()
-        if head["last_envelope_sha256"] != previous:
-            raise V2LaneError("head does not match the last record")
-        if int(head["count"]) != len(records):
-            raise V2LaneError("head count does not match the record count")
-        return records
-
+        """Read and verify the whole chain under the writer lock."""
+        with self._locked():
+            records, head = self._reconcile_locked()
+            if int(head["count"]) != len(records):
+                raise V2LaneError("head count does not match the record count")
+            return records
 
 __all__ = (
     "DEFAULT_CHAIN_ID",
