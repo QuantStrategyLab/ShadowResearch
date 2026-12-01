@@ -10,7 +10,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from datetime import date, datetime, time as dt_time, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -20,10 +20,9 @@ from shadow.calendar_consumer import DEFAULT_SPEC_DIR, load_spec, resolve_previo
 from shadow.feeder import (
     DEMO_SERIES,
     SeriesSpec,
-    _parse_finite_decimal,
     default_eod_decision_cutoff_utc,
     emit_market_records_from_payloads,
-    parse_flexible_iso_date,
+    select_fred_rate_row,
     select_nyfed_sofr_entry,
     select_tiingo_row,
     select_treasury_tbill_row,
@@ -57,6 +56,7 @@ DEFAULT_TREASURY_URL_TEMPLATE = (
     "https://home.treasury.gov/sites/default/files/interest-rates/yield{year}.csv"
 )
 FRED_DTB3_URL = "https://fred.stlouisfed.org/graph/fredgraph.csv?id=DTB3"
+FRED_DGS3MO_URL = "https://fred.stlouisfed.org/graph/fredgraph.csv?id=DGS3MO"
 NYFED_SOFR_BASE_URL = "https://markets.newyorkfed.org/api/rates/secured/sofr/search.json"
 TIINGO_DAILY_URL_TEMPLATE = (
     "https://api.tiingo.com/tiingo/daily/{ticker}/prices"
@@ -69,24 +69,16 @@ BROWSER_USER_AGENT = (
     "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
 
-LIVE_SERIES: tuple[SeriesSpec, ...] = (
-    DEMO_SERIES[0],
-    DEMO_SERIES[1],
-    SeriesSpec("QQQ", "QQQ", "etf_tiingo"),
-    DEMO_SERIES[2],
-    DEMO_SERIES[3],
-    DEMO_SERIES[4],
-    DEMO_SERIES[5],
-)
+LIVE_SERIES: tuple[SeriesSpec, ...] = DEMO_SERIES
 
 LIVE_PROVIDERS: dict[str, str] = {
     "TQQQ": "tiingo",
     "SOXL": "tiingo",
     "QQQ": "tiingo",
-    "XNDX": "yahoo",
-    "SEMI": "yahoo",
+    "XNDX": "tiingo",
+    "SEMI": "tiingo",
     "SOFR": "nyfed",
-    "TBILL_3M": "treasury",
+    "TBILL_3M": "fred",
 }
 
 
@@ -216,6 +208,8 @@ def _default_max_bytes_for_url(url: str) -> int:
         return MAX_NYFED_SOFR_RESPONSE_BYTES
     if host == "treasury.gov" or host.endswith(".treasury.gov"):
         return MAX_TREASURY_RESPONSE_BYTES
+    if host == "fred.stlouisfed.org" or host.endswith(".stlouisfed.org"):
+        return DEFAULT_MAX_MARKET_RESPONSE_BYTES
     return DEFAULT_MAX_MARKET_RESPONSE_BYTES
 
 
@@ -302,10 +296,15 @@ class TiingoDailyAdapter:
         )
 
     @staticmethod
-    def parse_payload(raw_bytes: bytes, session_date: str) -> dict:
+    def parse_payload(
+        raw_bytes: bytes,
+        session_date: str,
+        *,
+        price_field: str = "close",
+    ) -> dict:
         """Select and validate the Tiingo daily bar for session_date."""
         try:
-            row = select_tiingo_row(raw_bytes, session_date)
+            row = select_tiingo_row(raw_bytes, session_date, price_field=price_field)
         except ValueError as exc:
             if str(exc) == "session_not_in_payload":
                 raise SessionNotInPayloadError(
@@ -322,6 +321,7 @@ class TiingoDailyAdapter:
         session_date: str,
         *,
         lookback_days: int = 0,
+        price_field: str = "close",
     ) -> bytes:
         """Fetch and validate raw Tiingo JSON bytes for ticker and session_date."""
         token = str(self._environ.get(self._env_var, "")).strip()
@@ -340,7 +340,7 @@ class TiingoDailyAdapter:
             raise SourceThrottledError("tiingo_http_429")
         if status != 200:
             raise SourceUnavailableError(f"tiingo_http_{status}")
-        self.parse_payload(body, session_date)
+        self.parse_payload(body, session_date, price_field=price_field)
         return body
 
     def fetch_daily(
@@ -349,10 +349,63 @@ class TiingoDailyAdapter:
         session_date: str,
         *,
         lookback_days: int = 0,
+        price_field: str = "close",
     ) -> dict:
         """Fetch and return the Tiingo row dict for ticker on session_date."""
-        raw = self.fetch_bytes_for_session(ticker, session_date, lookback_days=lookback_days)
-        return self.parse_payload(raw, session_date)
+        raw = self.fetch_bytes_for_session(
+            ticker,
+            session_date,
+            lookback_days=lookback_days,
+            price_field=price_field,
+        )
+        return self.parse_payload(raw, session_date, price_field=price_field)
+
+
+class TiingoIndexTotalReturnAdapter(TiingoDailyAdapter):
+    """Tiingo adjusted-close adapter for index total-return proxy series."""
+
+    @staticmethod
+    def parse_payload(
+        raw_bytes: bytes,
+        session_date: str,
+        *,
+        price_field: str = "adjClose",
+    ) -> dict:
+        return TiingoDailyAdapter.parse_payload(
+            raw_bytes, session_date, price_field=price_field
+        )
+
+    def fetch_bytes_for_session(
+        self,
+        ticker: str,
+        session_date: str,
+        *,
+        lookback_days: int = 0,
+        price_field: str = "adjClose",
+    ) -> bytes:
+        return TiingoDailyAdapter.fetch_bytes_for_session(
+            self,
+            ticker,
+            session_date,
+            lookback_days=lookback_days,
+            price_field=price_field,
+        )
+
+    def fetch_daily(
+        self,
+        ticker: str,
+        session_date: str,
+        *,
+        lookback_days: int = 0,
+        price_field: str = "adjClose",
+    ) -> dict:
+        return TiingoDailyAdapter.fetch_daily(
+            self,
+            ticker,
+            session_date,
+            lookback_days=lookback_days,
+            price_field=price_field,
+        )
 
 
 class YahooChartAdapter:
@@ -596,65 +649,43 @@ class TreasuryYieldAdapter:
         return self.parse_payload(raw, session_date)
 
 
-class FredDtb3Adapter:
-    """Cross-check adapter for FRED DTB3 CSV (keyless)."""
+class FredSeriesAdapter:
+    """Keyless FRED ``fredgraph.csv`` adapter for one daily series."""
 
     provider = "fred"
+    series_id = "DTB3"
+    inclusive_session_date = False
 
     def __init__(
         self,
         *,
         transport: Transport | None = None,
-        endpoint: str = FRED_DTB3_URL,
+        endpoint: str | None = None,
     ) -> None:
         self._transport = _resolve_transport(transport)
-        self.endpoint = endpoint
+        self.endpoint = endpoint or (
+            f"https://fred.stlouisfed.org/graph/fredgraph.csv?id={self.series_id}"
+        )
 
-    @staticmethod
-    def parse_payload(raw_bytes: bytes, session_date: str) -> tuple[str, Decimal]:
+    @classmethod
+    def parse_payload(cls, raw_bytes: bytes, session_date: str) -> tuple[str, Decimal]:
         """Parse fredgraph CSV (skipping '#' comments and '.'/empty) up to session_date."""
         try:
-            text = raw_bytes.decode("utf-8-sig")
-        except UnicodeDecodeError as exc:
-            raise SourceUnavailableError("fred_invalid_encoding") from exc
-
-        data_lines = [
-            ln for ln in text.splitlines() if ln.strip() and not ln.lstrip().startswith("#")
-        ]
-        if not data_lines:
-            raise SourceUnavailableError("fred_empty_csv")
-
-        reader = csv.DictReader(io.StringIO("\n".join(data_lines)))
-        if reader.fieldnames is None:
-            raise SourceUnavailableError("fred_missing_header")
-        cols = [c.strip() for c in reader.fieldnames]
-        date_col = "observation_date" if "observation_date" in cols else ("DATE" if "DATE" in cols else None)
-        if date_col is None or "DTB3" not in cols:
-            raise SourceUnavailableError("fred_missing_columns")
-
-        best_date: str | None = None
-        best_val: Decimal | None = None
-        for row in reader:
-            cleaned = {k.strip(): (v.strip() if v is not None else "") for k, v in row.items() if k is not None}
-            raw_d = cleaned.get(date_col, "")
-            raw_v = cleaned.get("DTB3", "")
-            if not raw_d or raw_v in ("", ".", "N/A"):
-                continue
-            try:
-                iso_d = parse_flexible_iso_date(raw_d)
-                rate_dec = _parse_finite_decimal(raw_v, "fred_dtb3")
-            except ValueError as exc:
-                raise SourceUnavailableError(f"fred_parse_error:{exc}") from exc
-            if iso_d <= session_date and (best_date is None or iso_d > best_date):
-                best_date = iso_d
-                best_val = rate_dec / Decimal("100")
-
-        if best_date is None or best_val is None:
-            raise SessionNotInPayloadError(f"fred_session_not_in_payload:{session_date}")
-        return best_date, best_val
+            return select_fred_rate_row(
+                raw_bytes,
+                session_date,
+                series_id=cls.series_id,
+                inclusive_session_date=cls.inclusive_session_date,
+            )
+        except ValueError as exc:
+            if str(exc) == "session_not_in_payload":
+                raise SessionNotInPayloadError(
+                    f"fred_session_not_in_payload:{session_date}"
+                ) from exc
+            raise SourceUnavailableError(str(exc)) from exc
 
     def fetch_bytes_for_session(self, session_date: str) -> bytes:
-        """Fetch and validate FRED DTB3 CSV bytes."""
+        """Fetch and validate FRED CSV bytes."""
         status, body = self._transport(self.endpoint, {"Accept": "text/csv,text/plain"})
         if status != 200:
             raise SourceUnavailableError(f"fred_http_{status}")
@@ -662,9 +693,34 @@ class FredDtb3Adapter:
         return body
 
     def fetch_daily(self, session_date: str) -> tuple[str, Decimal]:
-        """Fetch and return (effective_date, dtb3_decimal_rate)."""
+        """Fetch and return (effective_date, decimal_rate)."""
         raw = self.fetch_bytes_for_session(session_date)
         return self.parse_payload(raw, session_date)
+
+
+class FredDtb3Adapter(FredSeriesAdapter):
+    """Cross-check adapter for FRED DTB3 CSV (keyless).
+
+    DTB3 keeps its original at-or-before selection: the query date is selectable.  The
+    T-1 exclusion is specific to the DGS3MO series used for TBILL_3M.
+    """
+
+    series_id = "DTB3"
+    inclusive_session_date = True
+
+
+class FredDgs3moAdapter(FredSeriesAdapter):
+    """Keyless FRED DGS3MO (3-month Treasury constant-maturity) adapter."""
+
+    series_id = "DGS3MO"
+
+    def __init__(
+        self,
+        *,
+        transport: Transport | None = None,
+        endpoint: str = FRED_DGS3MO_URL,
+    ) -> None:
+        super().__init__(transport=transport, endpoint=endpoint)
 
 
 class StooqDailyAdapter:
@@ -765,6 +821,9 @@ def emit_live_market_records(
     revision_seq: int = 0,
     treasury_endpoint: str | None = None,
     yahoo_symbol_map: Mapping[str, str] | None = None,
+    fred_endpoint: str = FRED_DGS3MO_URL,
+    tiingo_api_key_env: str = "TIINGO_API_KEY",
+    series: Sequence[SeriesSpec | tuple[str, str, str]] | None = None,
     session_close_utc: str | None = None,
     decision_cutoff_utc: str | None = None,
     observation_class: str = "live",
@@ -796,7 +855,16 @@ def emit_live_market_records(
         resolved_transport: Transport = _budgeted_transport
     else:
         resolved_transport = _resolve_transport(transport)
-    tiingo = TiingoDailyAdapter(transport=resolved_transport, environ=environ)
+    tiingo = TiingoDailyAdapter(
+        transport=resolved_transport,
+        environ=environ,
+        env_var=tiingo_api_key_env,
+    )
+    tiingo_index = TiingoIndexTotalReturnAdapter(
+        transport=resolved_transport,
+        environ=environ,
+        env_var=tiingo_api_key_env,
+    )
     yahoo = YahooChartAdapter(
         transport=resolved_transport,
         symbol_map=yahoo_symbol_map,
@@ -806,6 +874,13 @@ def emit_live_market_records(
     )
     nyfed = NyFedSofrAdapter(transport=resolved_transport)
     treasury = TreasuryYieldAdapter(transport=resolved_transport, endpoint=treasury_endpoint)
+    fred = FredDgs3moAdapter(transport=resolved_transport, endpoint=fred_endpoint)
+
+    eff_series = tuple(series) if series is not None else LIVE_SERIES
+    provider_for = dict(LIVE_PROVIDERS)
+    provider_for.setdefault("XNDX", "tiingo")
+    provider_for.setdefault("SEMI", "tiingo")
+    provider_for.setdefault("TBILL_3M", "fred")
 
     payloads: dict[str, bytes | None] = {}
     missing_reasons: dict[str, tuple[str, dict]] = {}
@@ -818,8 +893,8 @@ def emit_live_market_records(
         else 0
     )
 
-    for inst, series_id, kind in LIVE_SERIES:
-        provider = LIVE_PROVIDERS[inst]
+    for inst, series_id, kind in eff_series:
+        provider = provider_for.get(inst, "unknown")
         if deadline_monotonic is not None and budget_clock() >= deadline_monotonic:
             payloads[inst] = None
             missing_reasons[inst] = (
@@ -839,10 +914,18 @@ def emit_live_market_records(
                     session_date,
                     lookback_days=tiingo_lookback_days,
                 )
+            elif kind == "idx_tiingo_tr":
+                payloads[inst] = tiingo_index.fetch_bytes_for_session(
+                    series_id,
+                    session_date,
+                    lookback_days=tiingo_lookback_days,
+                )
             elif kind == "idx_yahoo":
                 payloads[inst] = yahoo.fetch_bytes_for_session(series_id, session_date)
             elif kind == "rate_sofr":
                 payloads[inst] = nyfed.fetch_bytes_for_session(session_date)
+            elif kind == "rate_tbill_fred":
+                payloads[inst] = fred.fetch_bytes_for_session(session_date)
             elif kind == "rate_tbill":
                 payloads[inst] = treasury.fetch_bytes_for_session(session_date)
             else:
@@ -857,15 +940,15 @@ def emit_live_market_records(
 
     archive_names = {
         inst: (
-            f"rev{revision_seq}_{LIVE_PROVIDERS[inst]}_{inst.lower()}_{session_date}."
-            f"{'csv' if kind == 'rate_tbill' else 'json'}"
+            f"rev{revision_seq}_{provider_for.get(inst, 'unknown')}_{inst.lower()}_{session_date}."
+            f"{'csv' if kind in ('rate_tbill', 'rate_tbill_fred') else 'json'}"
         )
-        for inst, _, kind in LIVE_SERIES
+        for inst, _, kind in eff_series
     }
-    fallback_ret = per_inst_retrieval_utc[LIVE_SERIES[-1].instrument]
+    fallback_ret = per_inst_retrieval_utc[eff_series[-1].instrument]
 
     return emit_market_records_from_payloads(
-        LIVE_SERIES,
+        eff_series,
         payloads,
         session_date=session_date,
         retrieval_time_utc=fallback_ret,
@@ -874,10 +957,10 @@ def emit_live_market_records(
         revision_seq=revision_seq,
         vintage="live_retrieval",
         observation_class=observation_class,
-        provider_for=LIVE_PROVIDERS,
+        provider_for=provider_for,
         missing_reason_for=lambda inst: missing_reasons.get(
             inst,
-            (f"source_unavailable:{LIVE_PROVIDERS[inst]}", {}),
+            (f"source_unavailable:{provider_for.get(inst, 'unknown')}", {}),
         ),
         archive_name_for=archive_names,
         decision_cutoff_utc=eff_decision_cutoff,

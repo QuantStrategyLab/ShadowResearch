@@ -19,6 +19,7 @@ from shadow.evaluator import ALL_BREAKER_IDS, REQUIRED_MARKET_SERIES, StubEvalua
 from shadow.feeder import (
     SOXL_PROXY_LABEL,
     emit_market_records_from_fixtures,
+    expected_prior_sofr_business_day,
     run_reconstruction_window,
     verify_market_record_raw_integrity,
 )
@@ -68,20 +69,29 @@ def _mock_ots_transport(
     return 404, b""
 
 
+_MULTI_SESSION_STATE = {"session_date": "2025-11-21"}
+
+
 def _multi_session_transport(
     url: str,
     headers: Mapping[str, str],
     *,
     withhold_inst: str | None = None,
 ) -> tuple[int, bytes]:
+    if "api.tiingo.com" in url:
+        import re as _re
+
+        m = _re.search(r"[?&]endDate=([0-9]{4}-[0-9]{2}-[0-9]{2})", url)
+        if m:
+            _MULTI_SESSION_STATE["session_date"] = m.group(1)
     if "/daily/TQQQ/prices" in url:
         if withhold_inst == "TQQQ":
             return 503, b"outage"
         return 200, json.dumps(
             [
-                {"date": "2025-11-21T00:00:00.000Z", "close": 47.48, "divCash": 0.0, "splitFactor": 1.0},
-                {"date": "2025-11-24T00:00:00.000Z", "close": 48.05, "divCash": 0.0, "splitFactor": 1.0},
-                {"date": "2025-11-25T00:00:00.000Z", "close": 48.10, "divCash": 0.0, "splitFactor": 1.0},
+                {"date": "2025-11-21T00:00:00.000Z", "close": 47.48, "adjClose": 47.48, "divCash": 0.0, "splitFactor": 1.0},
+                {"date": "2025-11-24T00:00:00.000Z", "close": 48.05, "adjClose": 48.05, "divCash": 0.0, "splitFactor": 1.0},
+                {"date": "2025-11-25T00:00:00.000Z", "close": 48.10, "adjClose": 48.10, "divCash": 0.0, "splitFactor": 1.0},
             ]
         ).encode("utf-8")
     if "/daily/SOXL/prices" in url:
@@ -89,19 +99,31 @@ def _multi_session_transport(
             return 503, b"outage"
         return 200, json.dumps(
             [
-                {"date": "2025-11-21T00:00:00.000Z", "close": 31.73, "divCash": 0.0, "splitFactor": 1.0},
-                {"date": "2025-11-24T00:00:00.000Z", "close": 32.00, "divCash": 0.0, "splitFactor": 1.0},
-                {"date": "2025-11-25T00:00:00.000Z", "close": 32.25, "divCash": 0.0, "splitFactor": 1.0},
+                {"date": "2025-11-21T00:00:00.000Z", "close": 31.73, "adjClose": 31.73, "divCash": 0.0, "splitFactor": 1.0},
+                {"date": "2025-11-24T00:00:00.000Z", "close": 32.00, "adjClose": 32.00, "divCash": 0.0, "splitFactor": 1.0},
+                {"date": "2025-11-25T00:00:00.000Z", "close": 32.25, "adjClose": 32.25, "divCash": 0.0, "splitFactor": 1.0},
             ]
         ).encode("utf-8")
     if "/daily/QQQ/prices" in url:
         if withhold_inst == "QQQ":
             return 503, b"outage"
+        rows = [
+            {"date": "2025-11-21T00:00:00.000Z", "close": 510.12, "adjClose": 510.12, "divCash": 0.0, "splitFactor": 1.0},
+            {"date": "2025-11-24T00:00:00.000Z", "close": 511.50, "adjClose": 511.50, "divCash": 0.0, "splitFactor": 1.0},
+            {"date": "2025-11-25T00:00:00.000Z", "close": 512.80, "adjClose": 512.80, "divCash": 0.0, "splitFactor": 1.0},
+        ]
+        if withhold_inst == "XNDX":
+            # QQQ row still arrives on close; the adjClose total-return proxy is absent.
+            rows = [{k: v for k, v in row.items() if k != "adjClose"} for row in rows]
+        return 200, json.dumps(rows).encode("utf-8")
+    if "/daily/SOXX/prices" in url:
+        if withhold_inst == "SEMI":
+            return 503, b"outage"
         return 200, json.dumps(
             [
-                {"date": "2025-11-21T00:00:00.000Z", "close": 510.12, "divCash": 0.0, "splitFactor": 1.0},
-                {"date": "2025-11-24T00:00:00.000Z", "close": 511.50, "divCash": 0.0, "splitFactor": 1.0},
-                {"date": "2025-11-25T00:00:00.000Z", "close": 512.80, "divCash": 0.0, "splitFactor": 1.0},
+                {"date": "2025-11-21T00:00:00.000Z", "close": 281.75, "adjClose": 281.75, "divCash": 0.0, "splitFactor": 1.0},
+                {"date": "2025-11-24T00:00:00.000Z", "close": 283.00, "adjClose": 283.00, "divCash": 0.0, "splitFactor": 1.0},
+                {"date": "2025-11-25T00:00:00.000Z", "close": 284.25, "adjClose": 284.25, "divCash": 0.0, "splitFactor": 1.0},
             ]
         ).encode("utf-8")
     if "%5EXNDX" in url:
@@ -147,6 +169,21 @@ def _multi_session_transport(
                     {"effectiveDate": "2025-11-24", "type": "SOFR", "percentRate": 3.90, "revisionIndicator": ""},
                 ]
             }
+        ).encode("utf-8")
+    if "fred.stlouisfed.org" in url:
+        if withhold_inst == "TBILL_3M":
+            return 503, b"outage"
+        expected = expected_prior_sofr_business_day(_MULTI_SESSION_STATE["session_date"])
+        dates = [expected]
+        cursor = date.fromisoformat(expected)
+        for _ in range(2):
+            cursor = date.fromisoformat(expected_prior_sofr_business_day(cursor.isoformat()))
+            dates.append(cursor.isoformat())
+        dates = sorted(set(dates))
+        return 200, (
+            "observation_date,DGS3MO\n"
+            + "\n".join(f"{d},3.90" for d in dates)
+            + "\n"
         ).encode("utf-8")
     if "treasury.example.test" in url:
         if withhold_inst == "TBILL_3M":

@@ -40,6 +40,7 @@ from shadow.calendar_consumer import (  # noqa: E402
     resolve_session,
 )
 from shadow.feeder import (  # noqa: E402
+    SeriesSpec,
     emit_market_records_from_payloads,
     expected_prior_sofr_business_day,
     extract_prior_close_from_tiingo_bytes,
@@ -55,6 +56,7 @@ from shadow.fuse_adapter import (  # noqa: E402
     PINNED_FUSE_SPEC_VERSION,
     ProductionChainLockedError,
     VendoredFuseEvaluator,
+    build_fuse_validated_inputs,
 )
 from shadow.ledger import (  # noqa: E402
     CanonicalizationError,
@@ -74,11 +76,16 @@ from shadow.ledger import (  # noqa: E402
     sha256_canonical,
     validate_record_body,
 )
+from shadow.manifest import load_effective_runtime_config  # noqa: E402
 from shadow.ots import OpenTimestampsClient, build_synthetic_ots_fixture  # noqa: E402
 from shadow.replay import replay_window  # noqa: E402
 from shadow.scheduler import (  # noqa: E402
+    PRODUCTION_CONFIG_CHAIN_ID,
+    PRODUCTION_CONFIG_SCHEMA_VERSION,
     CalendarCoverageError,
     DrillOnlyViolationError,
+    ProductionConfigIdentityError,
+    _extract_prior_session_closes,
     _retire_superseded_pending_rejected_state,
     detect_missed_runs,
     load_production_scheduler_config,
@@ -86,6 +93,7 @@ from shadow.scheduler import (  # noqa: E402
     run_daily_drill_cycle,
     run_production_cycle,
 )
+from shadow.sizing import policy_config_hash  # noqa: E402
 
 _NY_TZ = ZoneInfo("America/New_York")
 
@@ -225,6 +233,418 @@ class Sh2PipelineTest(unittest.TestCase):
                 calendar_spec=spec_v2,
             )
             self.assertTrue(ok_credit, issues)
+
+    def test_offline_production_fixtures_new_sources_all_seven_arrived(self) -> None:
+        # FRED bytes are a real recorded keyless response; Tiingo payloads are synthetic and
+        # deliberately have close != adjClose (see the fixture README).
+        fix = _REPO_ROOT / "tests" / "fixtures" / "sh2s" / "prod_2026-01-05"
+
+        def fixture_transport(url: str, headers: dict) -> tuple[int, bytes]:
+            del headers
+            low = url.lower()
+            if "/daily/tqqq/" in low:
+                return 200, (fix / "tiingo_tqqq_2026-01-05.json").read_bytes()
+            if "/daily/soxl/" in low:
+                return 200, (fix / "tiingo_soxl_2026-01-05.json").read_bytes()
+            if "/daily/qqq/" in low:
+                return 200, (fix / "tiingo_qqq_2026-01-05.json").read_bytes()
+            if "/daily/soxx/" in low:
+                return 200, (fix / "tiingo_soxx_2026-01-05.json").read_bytes()
+            if "markets.newyorkfed.org" in low:
+                return 200, (fix / "nyfed_sofr_2026-01-05.json").read_bytes()
+            if "fred.stlouisfed.org" in low:
+                return 200, (fix / "fred_dgs3mo_2026-01-05.csv").read_bytes()
+            return 404, b"not_found"
+
+        class _FakeOts(OpenTimestampsClient):
+            def stamp_digest(self, sha256_hex: str) -> tuple[bytes, str]:
+                ots_b, _ = build_synthetic_ots_fixture(sha256_hex, bitcoin_height=880100)
+                return ots_b, "https://a.pool.opentimestamps.org"
+
+        raw_cfg = json.loads(
+            (_REPO_ROOT / "config" / "production-scheduler.json").read_text(encoding="utf-8")
+        )
+        raw_cfg["production_chain_locked"] = False
+        raw_cfg["clk01_active"] = True
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg_path = Path(tmpdir) / "unlocked.json"
+            cfg_path.write_text(json.dumps(raw_cfg), encoding="utf-8")
+            root = Path(tmpdir) / "fixture_prod"
+            res = run_production_cycle(
+                session_date="2026-01-05",
+                data_dir=root,
+                config_path=cfg_path,
+                transport=fixture_transport,
+                environ={"TIINGO_API_KEY": "test-dummy-token"},
+                ots_client=_FakeOts(),
+                wall_clock=lambda: datetime(2026, 1, 5, 22, 30, tzinfo=timezone.utc),
+                clock=_fast_clock(),
+                sleeper=lambda _s: None,
+                evaluator=VendoredFuseEvaluator(),
+                expected_prior_head_sha256=GENESIS_PREV_HASH,
+                expected_pending_state_sha256=NO_PENDING_REJECTED_STATE_SHA256,
+                trusted_head_anchor_path=Path(tmpdir) / "fixture_anchor.json",
+            )
+            self.assertTrue(res["appended"], res)
+            self.assertEqual(res["report"]["chain_id"], "prod-sh2-v2")
+            series = {row["instrument"]: row for row in res["report"]["required_series"]}
+            self.assertEqual(set(series), {"TQQQ", "SOXL", "QQQ", "XNDX", "SEMI", "SOFR", "TBILL_3M"})
+            for inst in series:
+                self.assertEqual(series[inst]["status"], "arrived", inst)
+            self.assertEqual(series["XNDX"]["normalized_value"], "495")
+            self.assertEqual(series["SEMI"]["normalized_value"], "325")
+            # Real FRED DGS3MO has a 2026-01-05 row too; the selector must exclude it and
+            # choose the 2026-01-02 (T-1) value 4.21.
+            self.assertEqual(series["TBILL_3M"]["normalized_value"], "0.0421")
+            self.assertEqual(
+                series["TBILL_3M"]["disclosures"]["actual_effective_date"], "2026-01-02"
+            )
+            self.assertEqual(series["TBILL_3M"]["disclosures"]["vintage_lag"], "T-1")
+            self.assertEqual(series["TBILL_3M"]["disclosures"]["source_series"], "FRED:DGS3MO")
+            self.assertEqual(series["SEMI"]["disclosures"]["xsox_for_icesemit_substitution"], True)
+
+    def test_v1_production_config_refused_before_new_sources_or_v1_state(self) -> None:
+        """Review blocker #2: unlocked old-schema config must not run or load v1 state."""
+        raw_cfg = json.loads(
+            (_REPO_ROOT / "config" / "production-scheduler.json").read_text(encoding="utf-8")
+        )
+        raw_cfg["schema_version"] = "sh2-production-scheduler-v1"
+        raw_cfg["chain_id"] = "prod-sh2-v1"
+        raw_cfg["production_chain_locked"] = False
+        raw_cfg["clk01_active"] = True
+        raw_cfg["treasury_endpoint"] = "https://example.invalid/treasury.csv"
+        raw_cfg["yahoo_symbol_map"] = {"XNDX": "^XNDX", "XSOX": "XSOX"}
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir) / "v1_prod"
+            snapshots_dir = root / "state_snapshots"
+            snapshots_dir.mkdir(parents=True)
+            # A v1 pending-state file exists on disk; refusal must happen before loading it.
+            (snapshots_dir / "pending_rejected_state.json").write_text(
+                json.dumps(
+                    {
+                        "schema_version": "c-sh-pending-rejected-state-v1",
+                        "chain_id": "prod-sh2-v1",
+                        "base_sequence": 0,
+                        "rejected_session_date": "2026-01-05",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            v1_path = Path(tmpdir) / "unlocked-v1.json"
+            v1_path.write_text(json.dumps(raw_cfg), encoding="utf-8")
+
+            with self.assertRaises(ProductionConfigIdentityError) as loader_ctx:
+                load_production_scheduler_config(v1_path)
+            self.assertIn("unsupported_production_config_identity", str(loader_ctx.exception))
+            self.assertIn(PRODUCTION_CONFIG_SCHEMA_VERSION, str(loader_ctx.exception))
+            self.assertIn(PRODUCTION_CONFIG_CHAIN_ID, str(loader_ctx.exception))
+
+            v1_cfg = dataclasses.replace(
+                load_production_scheduler_config(
+                    _REPO_ROOT / "config" / "production-scheduler.json"
+                ),
+                schema_version="sh2-production-scheduler-v1",
+                chain_id="prod-sh2-v1",
+            )
+            with mock.patch(
+                "shadow.scheduler.load_pending_rejected_state_snapshot",
+                side_effect=AssertionError("v1 pending state must not be loaded"),
+            ) as pending_loader:
+                with self.assertRaises(ProductionConfigIdentityError):
+                    run_production_cycle(
+                        session_date="2026-01-05",
+                        data_dir=root,
+                        config=v1_cfg,
+                        expected_prior_head_sha256=GENESIS_PREV_HASH,
+                        expected_pending_state_sha256=NO_PENDING_REJECTED_STATE_SHA256,
+                    )
+                pending_loader.assert_not_called()
+
+            with mock.patch(
+                "shadow.scheduler.load_pending_rejected_state_snapshot",
+                side_effect=AssertionError("v1 pending state must not be loaded"),
+            ) as pending_loader_path:
+                with self.assertRaises(ProductionConfigIdentityError):
+                    run_production_cycle(
+                        session_date="2026-01-05",
+                        data_dir=root,
+                        config_path=v1_path,
+                        expected_prior_head_sha256=GENESIS_PREV_HASH,
+                        expected_pending_state_sha256=NO_PENDING_REJECTED_STATE_SHA256,
+                    )
+                pending_loader_path.assert_not_called()
+            self.assertFalse((root / "ledger").exists())
+
+    def test_daily_cycle_and_sh2_acceptance_policy_config_hash_agree(self) -> None:
+        """Round 2 finding #3: exercise the real daily-cycle identity path.
+
+        The daily cycle builds the effective runtime config (including resolving the Yahoo
+        symbol map) and commits its policy hash in the replay bundle.  The acceptance lane
+        loads the same effective config from disk.  Both hashes must agree, so the legacy
+        Yahoo/treasury defaults cannot perturb the v2 policy identity.
+        """
+        raw_cfg = json.loads(
+            (_REPO_ROOT / "config" / "production-scheduler.json").read_text(encoding="utf-8")
+        )
+        raw_cfg["production_chain_locked"] = False
+        raw_cfg["clk01_active"] = True
+
+        class _FakeOts(OpenTimestampsClient):
+            def stamp_digest(self, sha256_hex: str) -> tuple[bytes, str]:
+                ots_b, _ = build_synthetic_ots_fixture(sha256_hex, bitcoin_height=880100)
+                return ots_b, "https://a.pool.opentimestamps.org"
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg_path = Path(tmpdir) / "unlocked-production.json"
+            cfg_path.write_text(json.dumps(raw_cfg), encoding="utf-8")
+            root = Path(tmpdir) / "policy_hash_cycle"
+            res = run_production_cycle(
+                session_date="2026-01-05",
+                data_dir=root,
+                config_path=cfg_path,
+                transport=build_live_mock_transport("2026-01-05"),
+                environ={"TIINGO_API_KEY": "test-dummy-token"},
+                ots_client=_FakeOts(),
+                wall_clock=lambda: datetime(2026, 1, 5, 22, 30, tzinfo=timezone.utc),
+                clock=_fast_clock(),
+                sleeper=lambda _s: None,
+                expected_prior_head_sha256=GENESIS_PREV_HASH,
+                expected_pending_state_sha256=NO_PENDING_REJECTED_STATE_SHA256,
+                trusted_head_anchor_path=Path(tmpdir) / "policy_hash_anchor.json",
+            )
+            self.assertTrue(res["appended"], res)
+
+            bundle = json.loads(
+                (root / "replay" / "replay_bundle.json").read_text(encoding="utf-8")
+            )
+            daily_runtime = bundle["runtime_config"]
+            daily_hash = bundle["policy_config_hash"]
+            self.assertNotIn("yahoo_symbol_map", daily_runtime)
+            self.assertNotIn("treasury_endpoint", daily_runtime)
+
+            # Same effective-config loader used by the SH2 acceptance runner.
+            acceptance_runtime = load_effective_runtime_config(
+                _REPO_ROOT, config_path=cfg_path
+            )
+            self.assertEqual(daily_runtime, acceptance_runtime)
+
+            spec_v2 = load_spec(_REPO_ROOT / "specs" / "csa22-v2")
+            code_sha = compute_code_manifest_hash(_REPO_ROOT, calendar_version="csa22-v2")
+            acceptance_hash = policy_config_hash(
+                runtime_config=acceptance_runtime,
+                calendar_spec=spec_v2,
+                code_manifest_hash=code_sha,
+            )
+            self.assertEqual(daily_hash, acceptance_hash)
+            self.assertEqual(
+                daily_hash,
+                policy_config_hash(
+                    runtime_config=daily_runtime,
+                    calendar_spec=spec_v2,
+                    code_manifest_hash=code_sha,
+                ),
+            )
+
+    def test_proxy_prior_close_uses_current_response_adjusted_basis(self) -> None:
+        """Review finding #4: a hybrid 100/99/99 basis must produce a 0% proxy return."""
+        spec_v2 = load_spec(_REPO_ROOT / "specs" / "csa22-v2")
+        cal6 = resolve_session("XNYS", "2026-01-06", spec=spec_v2)
+        qqq_payload = json.dumps(
+            [
+                {"date": "2026-01-05T00:00:00.000Z", "close": 99.5, "adjClose": 99.0,
+                 "divCash": 0.5, "splitFactor": 1.0},
+                {"date": "2026-01-06T00:00:00.000Z", "close": 99.0, "adjClose": 99.0,
+                 "divCash": 0.0, "splitFactor": 1.0},
+            ]
+        ).encode("utf-8")
+        soxx_payload = json.dumps(
+            [
+                {"date": "2026-01-05T00:00:00.000Z", "close": 99.5, "adjClose": 99.0,
+                 "divCash": 0.5, "splitFactor": 1.0},
+                {"date": "2026-01-06T00:00:00.000Z", "close": 99.0, "adjClose": 99.0,
+                 "divCash": 0.0, "splitFactor": 1.0},
+            ]
+        ).encode("utf-8")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            archive_dir = Path(tmpdir) / "archive"
+            mkt_recs = emit_market_records_from_payloads(
+                (
+                    SeriesSpec("XNDX", "QQQ", "idx_tiingo_tr"),
+                    SeriesSpec("SEMI", "SOXX", "idx_tiingo_tr"),
+                ),
+                {"XNDX": qqq_payload, "SEMI": soxx_payload},
+                session_date="2026-01-06",
+                retrieval_time_utc="2026-01-06T22:00:00.000Z",
+                archive_dir=archive_dir,
+                calendar_spec=spec_v2,
+                vintage="live_retrieval",
+                observation_class="live",
+                provider_for={"XNDX": "tiingo", "SEMI": "tiingo"},
+                missing_reason_for=lambda _inst: "missing",
+            )
+            bundle = {
+                "sessions": [
+                    {
+                        "session_date": "2026-01-05",
+                        "market_records": [
+                            {"instrument": "XNDX", "normalized_value": "100"},
+                            {"instrument": "SEMI", "normalized_value": "100"},
+                        ],
+                    }
+                ]
+            }
+            prior_closes = _extract_prior_session_closes(
+                archive_dir=archive_dir,
+                mkt_recs=mkt_recs,
+                session_date="2026-01-06",
+                bundle_obj=bundle,
+                cal=cal6,
+                spec=spec_v2,
+                venue="XNYS",
+            )
+            self.assertEqual(prior_closes["XNDX"], "99")
+            self.assertEqual(prior_closes["SEMI"], "99")
+
+            inputs = {
+                "E": "50000",
+                "E_star": "50000",
+                "H": "0",
+                "L": "0",
+                "positions_source_record": {
+                    "as_of": "2026-01-06T22:00:00.000Z",
+                    "age_sessions": 0,
+                },
+                "broker_reconciliation_source_record": {
+                    "as_of": "2026-01-06T22:00:00.000Z",
+                    "age_sessions": 0,
+                },
+                "prior_closes": prior_closes,
+                "market_records": mkt_recs,
+                "funds": {
+                    "TQQQ": {"s": "1", "close_price": "100", "q_pre": 0,
+                             "sigma_forecast": "0.24"},
+                    "SOXL": {"s": "1", "close_price": "100", "q_pre": 0,
+                             "sigma_forecast": "0.24"},
+                },
+            }
+            vin = build_fuse_validated_inputs(
+                inputs,
+                cal6,
+                policy_hash="p",
+                session_date="2026-01-06",
+                as_of="2026-01-06T22:00:00.000Z",
+            )
+            self.assertEqual(vin["funds"]["TQQQ"]["index_return"], 0.0)
+            self.assertEqual(vin["funds"]["SOXL"]["index_return"], 0.0)
+
+    def test_proxy_prior_close_missing_from_response_fails_closed(self) -> None:
+        """Round 2 finding #1: no committed-adjClose fallback when the response lacks T-1.
+
+        Reviewer example: the prior session was committed at adjClose 100, Tiingo re-adjusts
+        the series and the response only carries the session row at 99.  Using 100 as the
+        prior close would produce -1%; using the committed value is forbidden, so the proxy
+        series must have no return and the evaluation must fail closed.
+        """
+        spec_v2 = load_spec(_REPO_ROOT / "specs" / "csa22-v2")
+        cal6 = resolve_session("XNYS", "2026-01-06", spec=spec_v2)
+        qqq_payload = json.dumps(
+            [
+                {"date": "2026-01-06T00:00:00.000Z", "close": 99.0, "adjClose": 99.0,
+                 "divCash": 0.0, "splitFactor": 1.0},
+            ]
+        ).encode("utf-8")
+        soxx_payload = json.dumps(
+            [
+                {"date": "2026-01-06T00:00:00.000Z", "close": 99.0, "adjClose": 99.0,
+                 "divCash": 0.0, "splitFactor": 1.0},
+            ]
+        ).encode("utf-8")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            archive_dir = Path(tmpdir) / "archive"
+            mkt_recs = emit_market_records_from_payloads(
+                (
+                    SeriesSpec("XNDX", "QQQ", "idx_tiingo_tr"),
+                    SeriesSpec("SEMI", "SOXX", "idx_tiingo_tr"),
+                ),
+                {"XNDX": qqq_payload, "SEMI": soxx_payload},
+                session_date="2026-01-06",
+                retrieval_time_utc="2026-01-06T22:00:00.000Z",
+                archive_dir=archive_dir,
+                calendar_spec=spec_v2,
+                vintage="live_retrieval",
+                observation_class="live",
+                provider_for={"XNDX": "tiingo", "SEMI": "tiingo"},
+                missing_reason_for=lambda _inst: "missing",
+            )
+            bundle = {
+                "sessions": [
+                    {
+                        "session_date": "2026-01-05",
+                        "market_records": [
+                            {"instrument": "XNDX", "normalized_value": "100"},
+                            {"instrument": "SEMI", "normalized_value": "100"},
+                        ],
+                    }
+                ]
+            }
+            prior_closes = _extract_prior_session_closes(
+                archive_dir=archive_dir,
+                mkt_recs=mkt_recs,
+                session_date="2026-01-06",
+                bundle_obj=bundle,
+                cal=cal6,
+                spec=spec_v2,
+                venue="XNYS",
+            )
+            self.assertNotIn("XNDX", prior_closes)
+            self.assertNotIn("SEMI", prior_closes)
+
+            inputs = {
+                "E": "50000",
+                "E_star": "50000",
+                "H": "0",
+                "L": "0",
+                "positions_source_record": {
+                    "as_of": "2026-01-06T22:00:00.000Z",
+                    "age_sessions": 0,
+                },
+                "broker_reconciliation_source_record": {
+                    "as_of": "2026-01-06T22:00:00.000Z",
+                    "age_sessions": 0,
+                },
+                "prior_closes": prior_closes,
+                "market_records": mkt_recs,
+                "funds": {
+                    "TQQQ": {"s": "1", "close_price": "99", "q_pre": 0,
+                             "sigma_forecast": "0.24"},
+                    "SOXL": {"s": "1", "close_price": "99", "q_pre": 0,
+                             "sigma_forecast": "0.24"},
+                },
+            }
+            vin = build_fuse_validated_inputs(
+                inputs,
+                cal6,
+                policy_hash="p",
+                session_date="2026-01-06",
+                as_of="2026-01-06T22:00:00.000Z",
+            )
+            self.assertIsNone(vin["funds"]["TQQQ"]["index_return"])
+            self.assertIsNone(vin["funds"]["SOXL"]["index_return"])
+            self.assertNotIn("market_data", vin["source_records"])
+
+            rows, _, _ = VendoredFuseEvaluator().evaluate(
+                PINNED_FUSE_SPEC_VERSION,
+                PINNED_FUSE_ENGINE_HASH,
+                "p",
+                "2026-01-06",
+                "2026-01-06T22:00:00.000Z",
+                "shadow",
+                vin,
+                {},
+                None,
+            )
+            self.assertEqual(rows["O1"]["state"], "NO-NEW-RISK")
+            self.assertTrue(rows["O1"]["would_have_tripped"])
 
     def test_state_snapshot_tamper_or_engine_drift_fails_closed(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -469,7 +889,7 @@ class Sh2PipelineTest(unittest.TestCase):
             root = Path(tmpdir) / "rej_v4"
             fdir_bad = Path(tmpdir) / "fixtures_missing_treasury"
             _build_session_fixture_files(fdir_bad, "2026-01-05")
-            (fdir_bad / "treasury_tbill_2026-01-05.csv").unlink()
+            (fdir_bad / "fred_dgs3mo_2026-01-05.csv").unlink()
 
             fdir_good = Path(tmpdir) / "fixtures_good"
             _build_session_fixture_files(fdir_good, "2026-01-06")
@@ -686,9 +1106,10 @@ class Sh2PipelineTest(unittest.TestCase):
             # Jan 7 fixtures containing Jan 6 (33000) -> Jan 7 (29500) = -10.606% on XNDX
             fdir_7_with_6 = Path(tmpdir) / "fix_07_with_06"
             _build_session_fixture_files(fdir_7_with_6, "2026-01-07")
-            y7 = json.loads((fdir_7_with_6 / "yahoo_xndx_2026-01-07.json").read_text(encoding="utf-8"))
-            y7["chart"]["result"][0]["indicators"]["quote"][0]["close"] = [33000.0, 29500.0]
-            (fdir_7_with_6 / "yahoo_xndx_2026-01-07.json").write_text(json.dumps(y7), encoding="utf-8")
+            y7 = json.loads((fdir_7_with_6 / "tiingo_qqq_2026-01-07.json").read_text(encoding="utf-8"))
+            y7[0]["close"] = y7[0]["adjClose"] = 33000.0
+            y7[1]["close"] = y7[1]["adjClose"] = 29500.0
+            (fdir_7_with_6 / "tiingo_qqq_2026-01-07.json").write_text(json.dumps(y7), encoding="utf-8")
 
             root_a = Path(tmpdir) / "skip_trip_l6"
             r5 = run_daily_drill_cycle(
@@ -718,10 +1139,11 @@ class Sh2PipelineTest(unittest.TestCase):
             _build_session_fixture_files(fdir_7_stale, "2026-01-07")
             ts_05 = int(datetime(2026, 1, 5, 16, 0, tzinfo=_NY_TZ).timestamp())
             ts_07 = int(datetime(2026, 1, 7, 16, 0, tzinfo=_NY_TZ).timestamp())
-            y7_only_05 = json.loads((fdir_7_stale / "yahoo_xndx_2026-01-07.json").read_text(encoding="utf-8"))
-            y7_only_05["chart"]["result"][0]["timestamp"] = [ts_05, ts_07]
-            y7_only_05["chart"]["result"][0]["indicators"]["quote"][0]["close"] = [29500.0, 29500.0]
-            (fdir_7_stale / "yahoo_xndx_2026-01-07.json").write_text(json.dumps(y7_only_05), encoding="utf-8")
+            y7_only_05 = json.loads((fdir_7_stale / "tiingo_qqq_2026-01-07.json").read_text(encoding="utf-8"))
+            y7_only_05[0]["date"] = "2026-01-05T00:00:00.000Z"
+            y7_only_05[0]["close"] = y7_only_05[0]["adjClose"] = 29500.0
+            y7_only_05[1]["close"] = y7_only_05[1]["adjClose"] = 29500.0
+            (fdir_7_stale / "tiingo_qqq_2026-01-07.json").write_text(json.dumps(y7_only_05), encoding="utf-8")
 
             root_b = Path(tmpdir) / "skip_fail_closed"
             run_daily_drill_cycle(
@@ -750,7 +1172,7 @@ class Sh2PipelineTest(unittest.TestCase):
             root1 = Path(tmpdir) / "same_day_o1"
             fdir_bad = Path(tmpdir) / "fix_missing_treasury"
             _build_session_fixture_files(fdir_bad, "2026-01-05")
-            (fdir_bad / "treasury_tbill_2026-01-05.csv").unlink()
+            (fdir_bad / "fred_dgs3mo_2026-01-05.csv").unlink()
             fdir_good = Path(tmpdir) / "fix_good"
             _build_session_fixture_files(fdir_good, "2026-01-05")
 
@@ -800,7 +1222,7 @@ class Sh2PipelineTest(unittest.TestCase):
 
             fdir_d1_bad = Path(tmpdir) / "fix_06_bad"
             _build_session_fixture_files(fdir_d1_bad, "2026-01-06")
-            (fdir_d1_bad / "treasury_tbill_2026-01-06.csv").unlink()
+            (fdir_d1_bad / "fred_dgs3mo_2026-01-06.csv").unlink()
             fdir_d1_good = Path(tmpdir) / "fix_06_good"
             _build_session_fixture_files(fdir_d1_good, "2026-01-06")
 
@@ -1082,7 +1504,7 @@ class Sh2PipelineTest(unittest.TestCase):
             _build_session_fixture_files(f5, "2026-01-05")
             _build_session_fixture_files(f6, "2026-01-06")
             _build_session_fixture_files(f6_bad, "2026-01-06")
-            (f6_bad / "treasury_tbill_2026-01-06.csv").unlink()
+            (f6_bad / "fred_dgs3mo_2026-01-06.csv").unlink()
 
             r0 = run_daily_drill_cycle(
                 session_date="2026-01-05",
@@ -1163,9 +1585,9 @@ class Sh2PipelineTest(unittest.TestCase):
             f7_good = Path(tmpdir) / "fix_07_good"
             _build_session_fixture_files(f5, "2026-01-05")
             _build_session_fixture_files(f6_bad, "2026-01-06")
-            (f6_bad / "treasury_tbill_2026-01-06.csv").unlink()
+            (f6_bad / "fred_dgs3mo_2026-01-06.csv").unlink()
             _build_session_fixture_files(f7_bad, "2026-01-07")
-            (f7_bad / "treasury_tbill_2026-01-07.csv").unlink()
+            (f7_bad / "fred_dgs3mo_2026-01-07.csv").unlink()
             _build_session_fixture_files(f7_good, "2026-01-07")
 
             r0 = run_daily_drill_cycle(
@@ -1370,7 +1792,7 @@ class Sh2PipelineTest(unittest.TestCase):
             d10 = trading_days[10]
             bad_d10 = Path(tmpdir) / "bad_d10"
             _build_session_fixture_files(bad_d10, d10)
-            (bad_d10 / f"treasury_tbill_{d10}.csv").unlink()
+            (bad_d10 / f"fred_dgs3mo_{d10}.csv").unlink()
             r10_rej = run_daily_drill_cycle(
                 session_date=d10,
                 data_dir=root,
@@ -1411,7 +1833,7 @@ class Sh2PipelineTest(unittest.TestCase):
             f6 = Path(tmpdir) / "fix_06"
             f7 = Path(tmpdir) / "fix_07"
             _build_session_fixture_files(f5_bad, "2026-01-05")
-            (f5_bad / "treasury_tbill_2026-01-05.csv").unlink()
+            (f5_bad / "fred_dgs3mo_2026-01-05.csv").unlink()
             _build_session_fixture_files(f6, "2026-01-06")
             _build_session_fixture_files(f7, "2026-01-07")
 
@@ -2039,7 +2461,7 @@ class Sh2PipelineTest(unittest.TestCase):
             base_rej_transport = build_live_mock_transport("2026-01-06")
 
             def _missing_tbill_transport(url: str, headers: dict):
-                if "treasury.gov" in url.lower():
+                if "fred.stlouisfed.org" in url.lower() or "treasury.gov" in url.lower():
                     return 404, b"missing"
                 return base_rej_transport(url, headers)
 
@@ -2327,13 +2749,27 @@ class Sh2PipelineTest(unittest.TestCase):
             self.assertEqual(v4_dl["reason"], "volatility_below_2x_but_not_yet_cleared")
             self.assertEqual(v4_dl["outputs"]["TQQQ"]["clearing_counter"], 1)
 
-    def test_production_treasury_endpoint_uses_par_yield_dataset(self) -> None:
+    def test_production_sources_require_no_yahoo_or_treasury_endpoints(self) -> None:
         raw_cfg = json.loads(
             (_REPO_ROOT / "config" / "production-scheduler.json").read_text(encoding="utf-8")
         )
-        endpoint = str(raw_cfg.get("treasury_endpoint", ""))
-        self.assertIn("type=daily_treasury_yield_curve", endpoint)
-        self.assertNotIn("daily_treasury_bill_rates", endpoint)
+        self.assertEqual(raw_cfg["chain_id"], "prod-sh2-v2")
+        self.assertEqual(raw_cfg["schema_version"], "sh2-production-scheduler-v2")
+        self.assertNotIn("treasury_endpoint", raw_cfg)
+        self.assertNotIn("yahoo_symbol_map", raw_cfg)
+        self.assertIn("id=DGS3MO", str(raw_cfg.get("fred_endpoint", "")))
+        self.assertEqual(raw_cfg.get("tiingo_api_key_env"), "TIINGO_API_KEY")
+
+        from shadow.feeder import DEMO_SERIES
+        from shadow.feeder_live import LIVE_PROVIDERS
+
+        kinds_by_inst = {spec.instrument: spec.kind for spec in DEMO_SERIES}
+        self.assertEqual(kinds_by_inst["XNDX"], "idx_tiingo_tr")
+        self.assertEqual(kinds_by_inst["SEMI"], "idx_tiingo_tr")
+        self.assertEqual(kinds_by_inst["TBILL_3M"], "rate_tbill_fred")
+        self.assertEqual(LIVE_PROVIDERS["XNDX"], "tiingo")
+        self.assertEqual(LIVE_PROVIDERS["SEMI"], "tiingo")
+        self.assertEqual(LIVE_PROVIDERS["TBILL_3M"], "fred")
 
     def test_v2_pending_adjustment_auto_clears_while_latched_mismatch_protected(self) -> None:
         from shadow.fuse_adapter import build_fuse_validated_inputs
@@ -3180,7 +3616,7 @@ class Sh2PipelineTest(unittest.TestCase):
             _build_session_fixture_files(f5, "2026-01-05")
             f6_bad = Path(tmpdir) / "f6_bad"
             _build_session_fixture_files(f6_bad, "2026-01-06")
-            (f6_bad / "treasury_tbill_2026-01-06.csv").unlink()
+            (f6_bad / "fred_dgs3mo_2026-01-06.csv").unlink()
             f7 = Path(tmpdir) / "f7"
             _build_session_fixture_files(f7, "2026-01-07")
 
@@ -3408,9 +3844,10 @@ class Sh2PipelineTest(unittest.TestCase):
             root = Path(tmpdir) / "bad_sigma_drill"
             f5 = Path(tmpdir) / "f5_bad_sigma"
             _build_session_fixture_files(f5, "2026-01-05")
-            y5 = json.loads((f5 / "yahoo_xndx_2026-01-05.json").read_text(encoding="utf-8"))
-            y5["chart"]["result"][0]["indicators"]["quote"][0]["close"] = [33000.0, 29500.0]
-            (f5 / "yahoo_xndx_2026-01-05.json").write_text(json.dumps(y5), encoding="utf-8")
+            y5 = json.loads((f5 / "tiingo_qqq_2026-01-05.json").read_text(encoding="utf-8"))
+            y5[0]["close"] = y5[0]["adjClose"] = 33000.0
+            y5[1]["close"] = y5[1]["adjClose"] = 29500.0
+            (f5 / "tiingo_qqq_2026-01-05.json").write_text(json.dumps(y5), encoding="utf-8")
 
             res = run_daily_drill_cycle(
                 session_date="2026-01-05",
@@ -3493,9 +3930,10 @@ class Sh2PipelineTest(unittest.TestCase):
             root = Path(tmpdir) / "float_qpre_drill"
             f5 = Path(tmpdir) / "f5_float_qpre"
             _build_session_fixture_files(f5, "2026-01-05")
-            y5 = json.loads((f5 / "yahoo_xndx_2026-01-05.json").read_text(encoding="utf-8"))
-            y5["chart"]["result"][0]["indicators"]["quote"][0]["close"] = [33000.0, 29500.0]
-            (f5 / "yahoo_xndx_2026-01-05.json").write_text(json.dumps(y5), encoding="utf-8")
+            y5 = json.loads((f5 / "tiingo_qqq_2026-01-05.json").read_text(encoding="utf-8"))
+            y5[0]["close"] = y5[0]["adjClose"] = 33000.0
+            y5[1]["close"] = y5[1]["adjClose"] = 29500.0
+            (f5 / "tiingo_qqq_2026-01-05.json").write_text(json.dumps(y5), encoding="utf-8")
 
             res = run_daily_drill_cycle(
                 session_date="2026-01-05",

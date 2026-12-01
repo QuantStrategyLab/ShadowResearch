@@ -313,7 +313,7 @@ class ReplayTest(unittest.TestCase):
                 retrieval_time_utc="2025-11-21T21:15:00.000Z",
                 archive_dir=archive_dir,
                 calendar_spec=spec,
-                series=DEMO_SERIES,
+                series=tuple(spec for spec in DEMO_SERIES if spec.instrument != "QQQ"),
             )
             six_built = build_record_body(
                 chain_id="drill-six-series-replay",

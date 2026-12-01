@@ -1,5 +1,5 @@
 {
-  "schema_version": "sh1-drill-scheduler-v1",
+  "schema_version": "sh1-drill-scheduler-v2",
   "chain_id": "drill-sh1-v1",
   "mode": "drill",
   "clk01_active": false,
@@ -12,11 +12,8 @@
   "decision_cutoff_et": "18:00",
   "decision_cutoff_half_day_et": "15:00",
   "commitment_deadline_et": "23:30",
-  "treasury_endpoint": "https://home.treasury.gov/sites/default/files/interest-rates/yield{year}.csv",
-  "yahoo_symbol_map": {
-    "XNDX": "^XNDX",
-    "XSOX": "XSOX"
-  },
+  "fred_endpoint": "https://fred.stlouisfed.org/graph/fredgraph.csv?id=DGS3MO",
+  "tiingo_api_key_env": "TIINGO_API_KEY",
   "ots_calendars": [
     "https://a.pool.opentimestamps.org",
     "https://b.pool.opentimestamps.org",

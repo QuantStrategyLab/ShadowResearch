@@ -7,6 +7,7 @@ import json
 import os
 import plistlib
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -25,6 +26,7 @@ if _SRC not in sys.path:
     sys.path.insert(0, _SRC)
 
 from shadow.calendar_consumer import load_spec, resolve_session
+from shadow.feeder import expected_prior_sofr_business_day
 from shadow.ledger import (
     GENESIS_PREV_HASH,
     LedgerAppendError,
@@ -86,20 +88,42 @@ def _mock_ots_transport(
     return 404, b""
 
 
+_MOCK_SESSION_DATE = {"value": "2025-11-21"}
+
+
+def _mock_fred_dgs3mo_csv(session_date: str) -> bytes:
+    expected = expected_prior_sofr_business_day(session_date)
+    dates = [expected]
+    cursor = date.fromisoformat(expected)
+    for _ in range(3):
+        cursor = date.fromisoformat(expected_prior_sofr_business_day(cursor.isoformat()))
+        dates.append(cursor.isoformat())
+    dates = sorted(set(dates))
+    return (
+        "observation_date,DGS3MO\n"
+        + "\n".join(f"{d},3.90" for d in dates)
+        + "\n"
+    ).encode("utf-8")
+
+
 def _mock_market_transport(
     url: str,
     headers: Mapping[str, str],
     *,
     withhold_inst: str | None = None,
 ) -> tuple[int, bytes]:
+    if "api.tiingo.com" in url:
+        m = re.search(r"[?&]endDate=([0-9]{4}-[0-9]{2}-[0-9]{2})", url)
+        if m:
+            _MOCK_SESSION_DATE["value"] = m.group(1)
     if "/daily/TQQQ/prices" in url:
         if withhold_inst == "TQQQ":
             return 503, b"outage"
         return 200, json.dumps(
             [
-                {"date": "2025-11-21T00:00:00.000Z", "close": 47.48, "divCash": 0.0, "splitFactor": 1.0},
-                {"date": "2025-11-24T00:00:00.000Z", "close": 48.05, "divCash": 0.0, "splitFactor": 1.0},
-                {"date": "2025-11-25T00:00:00.000Z", "close": 48.10, "divCash": 0.0, "splitFactor": 1.0},
+                {"date": "2025-11-21T00:00:00.000Z", "close": 47.48, "adjClose": 47.48, "divCash": 0.0, "splitFactor": 1.0},
+                {"date": "2025-11-24T00:00:00.000Z", "close": 48.05, "adjClose": 48.05, "divCash": 0.0, "splitFactor": 1.0},
+                {"date": "2025-11-25T00:00:00.000Z", "close": 48.10, "adjClose": 48.10, "divCash": 0.0, "splitFactor": 1.0},
             ]
         ).encode("utf-8")
     if "/daily/SOXL/prices" in url:
@@ -107,9 +131,9 @@ def _mock_market_transport(
             return 503, b"outage"
         return 200, json.dumps(
             [
-                {"date": "2025-11-21T00:00:00.000Z", "close": 31.73, "divCash": 0.0, "splitFactor": 1.0},
-                {"date": "2025-11-24T00:00:00.000Z", "close": 32.00, "divCash": 0.0, "splitFactor": 1.0},
-                {"date": "2025-11-25T00:00:00.000Z", "close": 32.25, "divCash": 0.0, "splitFactor": 1.0},
+                {"date": "2025-11-21T00:00:00.000Z", "close": 31.73, "adjClose": 31.73, "divCash": 0.0, "splitFactor": 1.0},
+                {"date": "2025-11-24T00:00:00.000Z", "close": 32.00, "adjClose": 32.00, "divCash": 0.0, "splitFactor": 1.0},
+                {"date": "2025-11-25T00:00:00.000Z", "close": 32.25, "adjClose": 32.25, "divCash": 0.0, "splitFactor": 1.0},
             ]
         ).encode("utf-8")
     if "/daily/QQQ/prices" in url:
@@ -117,9 +141,19 @@ def _mock_market_transport(
             return 503, b"outage"
         return 200, json.dumps(
             [
-                {"date": "2025-11-21T00:00:00.000Z", "close": 510.12, "divCash": 0.0, "splitFactor": 1.0},
-                {"date": "2025-11-24T00:00:00.000Z", "close": 511.50, "divCash": 0.0, "splitFactor": 1.0},
-                {"date": "2025-11-25T00:00:00.000Z", "close": 512.80, "divCash": 0.0, "splitFactor": 1.0},
+                {"date": "2025-11-21T00:00:00.000Z", "close": 510.12, "adjClose": 510.12, "divCash": 0.0, "splitFactor": 1.0},
+                {"date": "2025-11-24T00:00:00.000Z", "close": 511.50, "adjClose": 511.50, "divCash": 0.0, "splitFactor": 1.0},
+                {"date": "2025-11-25T00:00:00.000Z", "close": 512.80, "adjClose": 512.80, "divCash": 0.0, "splitFactor": 1.0},
+            ]
+        ).encode("utf-8")
+    if "/daily/SOXX/prices" in url:
+        if withhold_inst == "SEMI":
+            return 503, b"outage"
+        return 200, json.dumps(
+            [
+                {"date": "2025-11-21T00:00:00.000Z", "close": 281.75, "adjClose": 281.75, "divCash": 0.0, "splitFactor": 1.0},
+                {"date": "2025-11-24T00:00:00.000Z", "close": 283.00, "adjClose": 283.00, "divCash": 0.0, "splitFactor": 1.0},
+                {"date": "2025-11-25T00:00:00.000Z", "close": 284.25, "adjClose": 284.25, "divCash": 0.0, "splitFactor": 1.0},
             ]
         ).encode("utf-8")
     if "%5EXNDX" in url:
@@ -166,6 +200,10 @@ def _mock_market_transport(
                 ]
             }
         ).encode("utf-8")
+    if "fred.stlouisfed.org" in url:
+        if withhold_inst == "TBILL_3M":
+            return 503, b"outage"
+        return 200, _mock_fred_dgs3mo_csv(_MOCK_SESSION_DATE["value"])
     if "treasury.example.test" in url:
         if withhold_inst == "TBILL_3M":
             return 503, b"outage"
@@ -655,8 +693,11 @@ class SchedulerTest(unittest.TestCase):
                 if "/daily/" in url:
                     time.sleep(0.02)
                     return 200, json.dumps(
-                        [{"date": f"{ny_date_str}T00:00:00.000Z", "close": 50.0, "divCash": 0.0, "splitFactor": 1.0}]
+                        [{"date": f"{ny_date_str}T00:00:00.000Z", "close": 50.0, "adjClose": 50.0, "divCash": 0.0, "splitFactor": 1.0}]
                     ).encode("utf-8")
+                if "fred.stlouisfed.org" in url:
+                    time.sleep(0.02)
+                    return 200, _mock_fred_dgs3mo_csv(ny_date_str)
                 if "finance.yahoo.com" in url:
                     time.sleep(0.02)
                     bar_ts = int(
@@ -826,19 +867,32 @@ class SchedulerTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)
 
-            # 1. Item #7 regression: 6-series fixture missing QQQ MUST fail O1; complete 7-series succeeds
+            # 1. Item #7 regression: only QQQ missing (XNDX arrives from its own fixture)
+            #    MUST fail O1; complete 7-series succeeds
+            six_fix = root / "six_fixture_dir"
+            shutil.copytree(FEEDER_FIXTURES, six_fix)
+            (six_fix / "tiingo_qqq_2025-11-21.json").unlink()
             six_dir = root / "six_fix"
             six_res = run_daily_drill_cycle(
                 session_date="2025-11-21",
                 data_dir=six_dir,
                 config=cfg,
-                fixtures_dir=FEEDER_FIXTURES,
+                fixtures_dir=six_fix,
                 ots_transport=_mock_ots_transport,
                 wall_clock=_tick_clock("2025-11-21"),
             )
             self.assertFalse(six_res["appended"])
             self.assertTrue(six_res["fail_closed"])
             self.assertIn("QQQ", six_res["reason"])
+            six_series = {
+                row["instrument"]: row for row in six_res["report"]["required_series"]
+            }
+            self.assertEqual(len(six_series), 7)
+            self.assertEqual(six_series["XNDX"]["status"], "arrived")
+            missing = [
+                inst for inst, row in six_series.items() if row["status"] != "arrived"
+            ]
+            self.assertEqual(missing, ["QQQ"])
 
             seven_dir = root / "seven_fix"
             seven_res = run_daily_drill_cycle(
@@ -949,31 +1003,44 @@ class SchedulerTest(unittest.TestCase):
 
             # 7. Item #11: Consecutive trading-day count increments across Fri->Mon and skips holiday Thu->Fri
             def _multi_day_transport(url: str, headers: Mapping[str, str]) -> tuple[int, bytes]:
+                if "api.tiingo.com" in url:
+                    m = re.search(r"[?&]endDate=([0-9]{4}-[0-9]{2}-[0-9]{2})", url)
+                    if m:
+                        _MOCK_SESSION_DATE["value"] = m.group(1)
                 if "/daily/TQQQ/prices" in url:
                     return 200, json.dumps(
                         [
-                            {"date": "2025-11-21T00:00:00.000Z", "close": 47.48, "divCash": 0.0, "splitFactor": 1.0},
-                            {"date": "2025-11-24T00:00:00.000Z", "close": 48.05, "divCash": 0.0, "splitFactor": 1.0},
-                            {"date": "2025-11-26T00:00:00.000Z", "close": 48.20, "divCash": 0.0, "splitFactor": 1.0},
-                            {"date": "2025-11-28T00:00:00.000Z", "close": 48.35, "divCash": 0.0, "splitFactor": 1.0},
+                            {"date": "2025-11-21T00:00:00.000Z", "close": 47.48, "adjClose": 47.48, "divCash": 0.0, "splitFactor": 1.0},
+                            {"date": "2025-11-24T00:00:00.000Z", "close": 48.05, "adjClose": 48.05, "divCash": 0.0, "splitFactor": 1.0},
+                            {"date": "2025-11-26T00:00:00.000Z", "close": 48.20, "adjClose": 48.20, "divCash": 0.0, "splitFactor": 1.0},
+                            {"date": "2025-11-28T00:00:00.000Z", "close": 48.35, "adjClose": 48.35, "divCash": 0.0, "splitFactor": 1.0},
                         ]
                     ).encode("utf-8")
                 if "/daily/SOXL/prices" in url:
                     return 200, json.dumps(
                         [
-                            {"date": "2025-11-21T00:00:00.000Z", "close": 31.73, "divCash": 0.0, "splitFactor": 1.0},
-                            {"date": "2025-11-24T00:00:00.000Z", "close": 32.00, "divCash": 0.0, "splitFactor": 1.0},
-                            {"date": "2025-11-26T00:00:00.000Z", "close": 32.40, "divCash": 0.0, "splitFactor": 1.0},
-                            {"date": "2025-11-28T00:00:00.000Z", "close": 32.55, "divCash": 0.0, "splitFactor": 1.0},
+                            {"date": "2025-11-21T00:00:00.000Z", "close": 31.73, "adjClose": 31.73, "divCash": 0.0, "splitFactor": 1.0},
+                            {"date": "2025-11-24T00:00:00.000Z", "close": 32.00, "adjClose": 32.00, "divCash": 0.0, "splitFactor": 1.0},
+                            {"date": "2025-11-26T00:00:00.000Z", "close": 32.40, "adjClose": 32.40, "divCash": 0.0, "splitFactor": 1.0},
+                            {"date": "2025-11-28T00:00:00.000Z", "close": 32.55, "adjClose": 32.55, "divCash": 0.0, "splitFactor": 1.0},
                         ]
                     ).encode("utf-8")
                 if "/daily/QQQ/prices" in url:
                     return 200, json.dumps(
                         [
-                            {"date": "2025-11-21T00:00:00.000Z", "close": 510.12, "divCash": 0.0, "splitFactor": 1.0},
-                            {"date": "2025-11-24T00:00:00.000Z", "close": 511.50, "divCash": 0.0, "splitFactor": 1.0},
-                            {"date": "2025-11-26T00:00:00.000Z", "close": 513.00, "divCash": 0.0, "splitFactor": 1.0},
-                            {"date": "2025-11-28T00:00:00.000Z", "close": 514.00, "divCash": 0.0, "splitFactor": 1.0},
+                            {"date": "2025-11-21T00:00:00.000Z", "close": 510.12, "adjClose": 510.12, "divCash": 0.0, "splitFactor": 1.0},
+                            {"date": "2025-11-24T00:00:00.000Z", "close": 511.50, "adjClose": 511.50, "divCash": 0.0, "splitFactor": 1.0},
+                            {"date": "2025-11-26T00:00:00.000Z", "close": 513.00, "adjClose": 513.00, "divCash": 0.0, "splitFactor": 1.0},
+                            {"date": "2025-11-28T00:00:00.000Z", "close": 514.00, "adjClose": 514.00, "divCash": 0.0, "splitFactor": 1.0},
+                        ]
+                    ).encode("utf-8")
+                if "/daily/SOXX/prices" in url:
+                    return 200, json.dumps(
+                        [
+                            {"date": "2025-11-21T00:00:00.000Z", "close": 281.75, "adjClose": 281.75, "divCash": 0.0, "splitFactor": 1.0},
+                            {"date": "2025-11-24T00:00:00.000Z", "close": 283.00, "adjClose": 283.00, "divCash": 0.0, "splitFactor": 1.0},
+                            {"date": "2025-11-26T00:00:00.000Z", "close": 284.25, "adjClose": 284.25, "divCash": 0.0, "splitFactor": 1.0},
+                            {"date": "2025-11-28T00:00:00.000Z", "close": 285.50, "adjClose": 285.50, "divCash": 0.0, "splitFactor": 1.0},
                         ]
                     ).encode("utf-8")
                 if "%5EXNDX" in url:
@@ -1015,6 +1082,8 @@ class SchedulerTest(unittest.TestCase):
                             ]
                         }
                     ).encode("utf-8")
+                if "fred.stlouisfed.org" in url:
+                    return 200, _mock_fred_dgs3mo_csv(_MOCK_SESSION_DATE["value"])
                 if "treasury.example.test" in url:
                     return 200, (
                         b"Date,3 Mo\n"
@@ -1162,15 +1231,19 @@ class SchedulerTest(unittest.TestCase):
             def _hd_transport(url: str, headers: Mapping[str, str]) -> tuple[int, bytes]:
                 if "/daily/TQQQ/prices" in url:
                     return 200, json.dumps(
-                        [{"date": "2025-11-28T00:00:00.000Z", "close": 48.35, "divCash": 0.0, "splitFactor": 1.0}]
+                        [{"date": "2025-11-28T00:00:00.000Z", "close": 48.35, "adjClose": 48.35, "divCash": 0.0, "splitFactor": 1.0}]
                     ).encode("utf-8")
                 if "/daily/SOXL/prices" in url:
                     return 200, json.dumps(
-                        [{"date": "2025-11-28T00:00:00.000Z", "close": 32.55, "divCash": 0.0, "splitFactor": 1.0}]
+                        [{"date": "2025-11-28T00:00:00.000Z", "close": 32.55, "adjClose": 32.55, "divCash": 0.0, "splitFactor": 1.0}]
                     ).encode("utf-8")
                 if "/daily/QQQ/prices" in url:
                     return 200, json.dumps(
-                        [{"date": "2025-11-28T00:00:00.000Z", "close": 514.00, "divCash": 0.0, "splitFactor": 1.0}]
+                        [{"date": "2025-11-28T00:00:00.000Z", "close": 514.00, "adjClose": 514.00, "divCash": 0.0, "splitFactor": 1.0}]
+                    ).encode("utf-8")
+                if "/daily/SOXX/prices" in url:
+                    return 200, json.dumps(
+                        [{"date": "2025-11-28T00:00:00.000Z", "close": 285.50, "adjClose": 285.50, "divCash": 0.0, "splitFactor": 1.0}]
                     ).encode("utf-8")
                 if "%5EXNDX" in url:
                     return 200, json.dumps(
@@ -1204,6 +1277,8 @@ class SchedulerTest(unittest.TestCase):
                     return 200, json.dumps(
                         {"refRates": [{"effectiveDate": "2025-11-26", "type": "SOFR", "percentRate": 3.89, "revisionIndicator": ""}]}
                     ).encode("utf-8")
+                if "fred.stlouisfed.org" in url:
+                    return 200, _mock_fred_dgs3mo_csv("2025-11-28")
                 if "treasury.example.test" in url:
                     return 200, b"Date,3 Mo\n2025-11-26,3.88\n"
                 return 404, b""
@@ -1822,19 +1897,23 @@ class SchedulerTest(unittest.TestCase):
             # (d) R6 #2/#6 case 1: Half-day --session auto heals stale pre-upgrade fail-closed reports after committed crash
             def _hd_transport(url: str, headers: Mapping[str, str], *, withhold_qqq: bool = False) -> tuple[int, bytes]:
                 if "/daily/TQQQ/prices" in url:
-                    return 200, json.dumps([{"date": "2025-11-28T00:00:00.000Z", "close": 48.35, "divCash": 0.0, "splitFactor": 1.0}]).encode("utf-8")
+                    return 200, json.dumps([{"date": "2025-11-28T00:00:00.000Z", "close": 48.35, "adjClose": 48.35, "divCash": 0.0, "splitFactor": 1.0}]).encode("utf-8")
                 if "/daily/SOXL/prices" in url:
-                    return 200, json.dumps([{"date": "2025-11-28T00:00:00.000Z", "close": 32.55, "divCash": 0.0, "splitFactor": 1.0}]).encode("utf-8")
+                    return 200, json.dumps([{"date": "2025-11-28T00:00:00.000Z", "close": 32.55, "adjClose": 32.55, "divCash": 0.0, "splitFactor": 1.0}]).encode("utf-8")
                 if "/daily/QQQ/prices" in url:
                     if withhold_qqq:
                         return 503, b"outage"
-                    return 200, json.dumps([{"date": "2025-11-28T00:00:00.000Z", "close": 514.00, "divCash": 0.0, "splitFactor": 1.0}]).encode("utf-8")
+                    return 200, json.dumps([{"date": "2025-11-28T00:00:00.000Z", "close": 514.00, "adjClose": 514.00, "divCash": 0.0, "splitFactor": 1.0}]).encode("utf-8")
+                if "/daily/SOXX/prices" in url:
+                    return 200, json.dumps([{"date": "2025-11-28T00:00:00.000Z", "close": 285.50, "adjClose": 285.50, "divCash": 0.0, "splitFactor": 1.0}]).encode("utf-8")
                 if "%5EXNDX" in url:
                     return 200, json.dumps({"chart": {"result": [{"meta": {"symbol": "^XNDX", "instrumentType": "INDEX"}, "timestamp": [1764352800], "indicators": {"quote": [{"close": [29700.0]}]}}]}}).encode("utf-8")
                 if "XSOX" in url:
                     return 200, json.dumps({"chart": {"result": [{"meta": {"symbol": "XSOX", "instrumentType": "INDEX"}, "timestamp": [1764352800], "indicators": {"quote": [{"close": [8230.0]}]}}]}}).encode("utf-8")
                 if "markets.newyorkfed.org" in url:
                     return 200, json.dumps({"refRates": [{"effectiveDate": "2025-11-26", "type": "SOFR", "percentRate": 3.89, "revisionIndicator": ""}]}).encode("utf-8")
+                if "fred.stlouisfed.org" in url:
+                    return 200, _mock_fred_dgs3mo_csv("2025-11-28")
                 if "treasury.example.test" in url:
                     return 200, b"Date,3 Mo\n2025-11-28,3.88\n"
                 return 404, b""
@@ -3183,13 +3262,13 @@ class SchedulerTest(unittest.TestCase):
                 self.assertEqual(at["silent_missed_days"], ["2025-11-24"])
                 self.assertIn("2025-11-24", at["failed_days"])
 
-    def test_r16_stale_treasury_csv_fails_o1_and_missed_run_audit(self) -> None:
-        """P2 regression: stale Treasury CSV (01/04/1954,1.33) fails O1 with 0 appends and non-ok missed-run audit."""
+    def test_r16_stale_fred_dgs3mo_fails_o1_and_missed_run_audit(self) -> None:
+        """P2 regression: stale FRED DGS3MO (1954-01-04) fails O1 with 0 appends and non-ok missed-run audit."""
         cfg = load_scheduler_config(DEFAULT_SCHEDULER_CONFIG_PATH)
 
-        def stale_treasury_transport(url: str, headers: dict[str, str]) -> tuple[int, bytes]:
-            if "treasury.example.test" in url:
-                return 200, b"Date,3 Mo\n01/04/1954,1.33\n"
+        def stale_fred_transport(url: str, headers: dict[str, str]) -> tuple[int, bytes]:
+            if "fred.stlouisfed.org" in url:
+                return 200, b"observation_date,DGS3MO\n1954-01-04,1.33\n"
             return _mock_market_transport(url, headers)
 
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -3198,7 +3277,7 @@ class SchedulerTest(unittest.TestCase):
                 session_date="2025-11-21",
                 data_dir=stale_dir,
                 config=cfg,
-                transport=stale_treasury_transport,
+                transport=stale_fred_transport,
                 environ={"TIINGO_API_KEY": "test-key"},
                 ots_transport=_mock_ots_transport,
                 wall_clock=_tick_clock("2025-11-21"),
@@ -3720,7 +3799,7 @@ class SchedulerTest(unittest.TestCase):
             def _bad_tqqq_transport(url: str, headers: Mapping[str, str]) -> tuple[int, bytes]:
                 if "/tiingo/daily/TQQQ/" in url:
                     return 200, json.dumps(
-                        [{"date": "2025-11-21T00:00:00.000Z", "close": 47.48, "divCash": 0.0, "splitFactor": "N/A"}]
+                        [{"date": "2025-11-21T00:00:00.000Z", "close": 47.48, "adjClose": 47.48, "divCash": 0.0, "splitFactor": "N/A"}]
                     ).encode("utf-8")
                 return _mock_market_transport(url, headers)
 

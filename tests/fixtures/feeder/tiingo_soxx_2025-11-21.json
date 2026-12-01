@@ -1,0 +1,16 @@
+[
+  {
+    "date": "2025-11-20T00:00:00.000Z",
+    "close": 278.70,
+    "adjClose": 279.40,
+    "divCash": 0.70,
+    "splitFactor": 1.0
+  },
+  {
+    "date": "2025-11-21T00:00:00.000Z",
+    "close": 281.05,
+    "adjClose": 281.75,
+    "divCash": 0.70,
+    "splitFactor": 1.0
+  }
+]
