@@ -294,8 +294,8 @@ class Sh2PipelineTest(unittest.TestCase):
             self.assertEqual(series["XNDX"]["normalized_value"], "495")
             self.assertEqual(series["SEMI"]["normalized_value"], "325")
             # Real FRED DGS3MO has a 2026-01-05 row too; the selector must exclude it and
-            # choose the 2026-01-02 (T-1) value 3.65.
-            self.assertEqual(series["TBILL_3M"]["normalized_value"], "0.0365")
+            # choose the 2026-01-02 (T-1) value 4.21.
+            self.assertEqual(series["TBILL_3M"]["normalized_value"], "0.0421")
             self.assertEqual(
                 series["TBILL_3M"]["disclosures"]["actual_effective_date"], "2026-01-02"
             )
