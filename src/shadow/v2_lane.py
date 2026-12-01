@@ -170,18 +170,35 @@ class V2ShadowLane:
             _, head = self._reconcile_locked(repair=repair)
             return dict(head)
 
-    def snapshot(self) -> dict[str, Any]:
-        """Return records, head, and exact file bytes under one writer lock."""
+    def snapshot(self, *, include_anchor: bool = False) -> dict[str, Any]:
+        """Return records, head, and exact file bytes under one writer lock.
+
+        With ``include_anchor`` the anchor-pair existence check and the reads of
+        ``anchor.json`` / ``records.jsonl.ots`` happen under the same lock that
+        ``anchor_records()`` uses to publish both files, so a concurrent anchor
+        cannot yield a partial pair or be omitted from the snapshot.
+        """
         with self._locked():
+            if include_anchor:
+                has_anchor = self.anchor_path.is_file()
+                has_proof = self.proof_path.is_file()
+                if has_anchor != has_proof:
+                    raise V2LaneError(
+                        "lane must contain both anchor.json and records.jsonl.ots or neither"
+                    )
             records, head = self._reconcile_locked()
             records_bytes = self.records_path.read_bytes() if self.records_path.exists() else b""
             head_bytes = self.head_path.read_bytes() if self.head_path.exists() else b""
-            return {
+            result = {
                 "records": records,
                 "head": dict(head),
                 "records_bytes": records_bytes,
                 "head_bytes": head_bytes,
             }
+            if include_anchor:
+                result["anchor_bytes"] = self.anchor_path.read_bytes() if has_anchor else None
+                result["proof_bytes"] = self.proof_path.read_bytes() if has_proof else None
+            return result
 
     @contextmanager
     def _locked(self) -> Iterator[None]:
