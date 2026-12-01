@@ -678,7 +678,7 @@ class CloudRunJobTest(unittest.TestCase):
             base_rej_t = build_live_mock_transport("2026-01-06")
 
             def _missing_tbill_cr(url: str, headers: dict):
-                if "treasury.gov" in url.lower():
+                if "fred.stlouisfed.org" in url.lower() or "treasury.gov" in url.lower():
                     return 404, b"missing"
                 return base_rej_t(url, headers)
 
@@ -1447,7 +1447,7 @@ class CloudRunJobTest(unittest.TestCase):
             base_rej_t = build_live_mock_transport("2026-01-06")
 
             def _missing_tbill_6(url: str, headers: dict):
-                if "treasury.gov" in url.lower():
+                if "fred.stlouisfed.org" in url.lower() or "treasury.gov" in url.lower():
                     return 404, b"missing"
                 return base_rej_t(url, headers)
 
@@ -1495,7 +1495,7 @@ class CloudRunJobTest(unittest.TestCase):
             base_rej_t7 = build_live_mock_transport("2026-01-07")
 
             def _missing_tbill_7(url: str, headers: dict):
-                if "treasury.gov" in url.lower():
+                if "fred.stlouisfed.org" in url.lower() or "treasury.gov" in url.lower():
                     return 404, b"missing"
                 return base_rej_t7(url, headers)
 
@@ -1593,7 +1593,7 @@ class CloudRunJobTest(unittest.TestCase):
             base_rej_t6 = build_live_mock_transport("2026-01-06")
 
             def _missing_tbill_6(url: str, headers: dict):
-                if "treasury.gov" in url.lower():
+                if "fred.stlouisfed.org" in url.lower() or "treasury.gov" in url.lower():
                     return 404, b"missing"
                 return base_rej_t6(url, headers)
 

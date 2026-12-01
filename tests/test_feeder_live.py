@@ -27,6 +27,7 @@ from shadow.calendar_consumer import DEFAULT_SPEC_DIR, load_spec
 from shadow.feeder import (
     DEMO_SERIES,
     SOXL_PROXY_LABEL,
+    SeriesSpec,
     emit_market_records_from_payloads,
     read_verified_archived_bytes,
 )
@@ -295,10 +296,12 @@ class LiveFeederAdaptersTest(unittest.TestCase):
                 utc_clock=_ticking_utc_clock("2026-11-20"),
                 calendar_spec=_build_valid_synthetic_2026_calendar(Path(tmpdir)),
             )
+            # XNDX is now a Tiingo QQQ total-return proxy; without a Tiingo key it fails closed
+            # before transport, so the legacy Yahoo ETF mismatch cannot reach the XNDX record.
             xndx = next(r for r in records if r["instrument"] == "XNDX")
             self.assertIsNone(xndx["normalized_value"])
             self.assertEqual(xndx["eligibility"]["eligible"], False)
-            self.assertEqual(xndx["eligibility"]["reason"], "instrument_mismatch")
+            self.assertEqual(xndx["eligibility"]["reason"], "credential_absent")
 
     def test_yahoo_spacing_and_429_retry_with_fake_clock(self) -> None:
         clk = FakeClock(start=100.0)
@@ -382,6 +385,61 @@ class LiveFeederAdaptersTest(unittest.TestCase):
             self.assertEqual(sofr["disclosures"]["revision_indicator"], "")
             self.assertTrue(sofr["eligibility"]["eligible"])
 
+    def test_fred_dgs3mo_t_minus_1_not_yet_published_fails_closed(self) -> None:
+        stale = b"observation_date,DGS3MO\n2026-11-17,4.16\n2026-11-18,4.15\n"
+        with tempfile.TemporaryDirectory() as tmpdir:
+            rec = emit_market_records_from_payloads(
+                (SeriesSpec("TBILL_3M", "DGS3MO", "rate_tbill_fred"),),
+                {"TBILL_3M": stale},
+                session_date="2026-11-20",
+                retrieval_time_utc="2026-11-20T22:30:00.000Z",
+                archive_dir=Path(tmpdir) / "arch",
+                vintage="live_retrieval",
+                observation_class="live",
+                provider_for={"TBILL_3M": "fred"},
+                missing_reason_for=lambda inst: f"missing:{inst}",
+            )[0]
+            self.assertEqual(rec["normalized_value"], "0.0415")
+            self.assertFalse(rec["eligibility"]["eligible"])
+            self.assertEqual(rec["eligibility"]["reason"], "tbill_stale_effective_date")
+            self.assertEqual(rec["disclosures"]["vintage_lag"], "stale")
+            self.assertEqual(rec["disclosures"]["actual_effective_date"], "2026-11-18")
+            self.assertEqual(rec["disclosures"]["expected_prior_business_day"], "2026-11-19")
+            self.assertEqual(rec["disclosures"]["lag_rule"], "T-1 prior business day (same rule as SOFR)")
+
+    def test_tiingo_index_session_not_in_payload_fails_closed(self) -> None:
+        prior_only = json.dumps(
+            [
+                {
+                    "date": "2026-11-19T00:00:00.000Z",
+                    "close": 510.0,
+                    "adjClose": 510.0,
+                    "divCash": 0.0,
+                    "splitFactor": 1.0,
+                }
+            ]
+        ).encode("utf-8")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            recs = emit_market_records_from_payloads(
+                (
+                    SeriesSpec("XNDX", "QQQ", "idx_tiingo_tr"),
+                    SeriesSpec("SEMI", "SOXX", "idx_tiingo_tr"),
+                ),
+                {"XNDX": prior_only, "SEMI": prior_only},
+                session_date="2026-11-20",
+                retrieval_time_utc="2026-11-20T22:30:00.000Z",
+                archive_dir=Path(tmpdir) / "arch",
+                vintage="live_retrieval",
+                observation_class="live",
+                provider_for={"XNDX": "tiingo", "SEMI": "tiingo"},
+                missing_reason_for=lambda inst: f"missing:{inst}",
+            )
+            by_inst = {r["instrument"]: r for r in recs}
+            for inst in ("XNDX", "SEMI"):
+                self.assertIsNone(by_inst[inst]["normalized_value"])
+                self.assertFalse(by_inst[inst]["eligibility"]["eligible"])
+                self.assertEqual(by_inst[inst]["eligibility"]["reason"], "session_not_in_payload")
+
     def test_treasury_full_shape_and_trimmed_csv_and_unverified_endpoint(self) -> None:
         self.assertEqual(TREASURY_ENDPOINT_VERIFICATION, "unverified")
         calls: list[str] = []
@@ -441,7 +499,7 @@ class LiveFeederAdaptersTest(unittest.TestCase):
             )
             tbill = next(r for r in records if r["instrument"] == "TBILL_3M")
             self.assertIsNone(tbill["normalized_value"])
-            self.assertEqual(tbill["eligibility"]["reason"], "source_unavailable:treasury")
+            self.assertTrue(tbill["eligibility"]["reason"].startswith("source_unavailable:fred"))
             self.assertFalse(any("treasury" in u for u in calls))
 
     def test_fred_synthetic_fixture_and_dot_missing_handling(self) -> None:
@@ -467,6 +525,14 @@ class LiveFeederAdaptersTest(unittest.TestCase):
         eff_dot, rate_dot = dot_adapter.fetch_daily("2026-11-20")
         self.assertEqual(eff_dot, "2026-11-18")
         self.assertEqual(rate_dot, Decimal("0.0415"))
+
+    def test_fred_dtb3_may_select_the_query_date(self) -> None:
+        """Round 2 finding #2: DTB3 keeps its original at-or-before selection."""
+        fred_bytes = (LIVE_FIXTURES / "fred_dtb3_excerpt_2026-11-21.csv").read_bytes()
+        adapter = FredDtb3Adapter(transport=lambda _url, _headers: (200, fred_bytes))
+        eff_date, rate = adapter.fetch_daily("2026-11-18")
+        self.assertEqual(eff_date, "2026-11-18")
+        self.assertEqual(rate, Decimal("0.0405"))
 
     def test_stooq_challenge_body_raises_and_synthetic_csv_parses(self) -> None:
         challenge_body = (LIVE_FIXTURES / "stooq_challenge_2026-11-21.html").read_bytes()
@@ -503,21 +569,24 @@ class LiveFeederAdaptersTest(unittest.TestCase):
 
     def test_emit_live_market_records_end_to_end_seven_series_and_mixed_failures(self) -> None:
         nyfed_body = (LIVE_FIXTURES / "nyfed_sofr_2026-11-21.json").read_bytes()
-        yahoo_etf_body = (LIVE_FIXTURES / "yahoo_xndx_etf_2026-11-21.json").read_bytes()
-        yahoo_xsox_ok = _yahoo_index_payload("XSOX", "2026-11-20", 8123.45)
-        yahoo_xndx_ok = _yahoo_index_payload("^XNDX", "2026-11-20", 29500.5)
         tiingo_tqqq_2025 = json.dumps(
-            [{"date": "2025-11-21T00:00:00.000Z", "close": 47.48, "divCash": 0.0, "splitFactor": 1.0}]
+            [{"date": "2025-11-21T00:00:00.000Z", "close": 47.48, "adjClose": 47.48, "divCash": 0.0, "splitFactor": 1.0}]
         ).encode("utf-8")
         tiingo_tqqq_2026 = json.dumps(
-            [{"date": "2026-11-20T00:00:00.000Z", "close": 52.10, "divCash": 0.0, "splitFactor": 1.0}]
+            [{"date": "2026-11-20T00:00:00.000Z", "close": 52.10, "adjClose": 52.10, "divCash": 0.0, "splitFactor": 1.0}]
         ).encode("utf-8")
         tiingo_soxl_2026 = json.dumps(
-            [{"date": "2026-11-20T00:00:00.000Z", "close": 33.40, "divCash": 0.05, "splitFactor": 1.0}]
+            [{"date": "2026-11-20T00:00:00.000Z", "close": 33.40, "adjClose": 33.40, "divCash": 0.05, "splitFactor": 1.0}]
         ).encode("utf-8")
         tiingo_qqq_2026 = json.dumps(
-            [{"date": "2026-11-20T00:00:00.000Z", "close": 511.25, "divCash": 0.0, "splitFactor": 1.0}]
+            [{"date": "2026-11-20T00:00:00.000Z", "close": 511.25, "adjClose": 511.25, "divCash": 0.0, "splitFactor": 1.0}]
         ).encode("utf-8")
+        tiingo_soxx_2026 = json.dumps(
+            [{"date": "2026-11-20T00:00:00.000Z", "close": 281.75, "adjClose": 281.75, "divCash": 0.0, "splitFactor": 1.0}]
+        ).encode("utf-8")
+        fred_dgs3mo = (
+            b"observation_date,DGS3MO\n2026-11-17,4.15\n2026-11-18,4.16\n2026-11-19,4.17\n"
+        )
         # QQQ intentionally missing 2026-11-20 on rev 0 to exercise session_not_in_payload
         tiingo_qqq_empty = b"[]"
         clk = FakeClock(start=500.0)
@@ -529,12 +598,12 @@ class LiveFeederAdaptersTest(unittest.TestCase):
                 return 200, tiingo_soxl_2026
             if "/daily/QQQ/prices" in url:
                 return 200, tiingo_qqq_empty
-            if "%5EXNDX" in url:
-                return 200, yahoo_etf_body
-            if "finance.yahoo.com" in url and "XSOX" in url:
-                return 200, yahoo_xsox_ok
+            if "/daily/SOXX/prices" in url:
+                return 200, tiingo_soxx_2026
             if "markets.newyorkfed.org" in url:
                 return 200, nyfed_body
+            if "fred.stlouisfed.org" in url:
+                return 503, b"outage"
             raise AssertionError(f"Unexpected URL: {url}")
 
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -558,7 +627,12 @@ class LiveFeederAdaptersTest(unittest.TestCase):
             by_inst = {r["instrument"]: r for r in records}
 
             # Successful series archived & hash-verified
-            for inst, exp_val in (("TQQQ", "52.1"), ("SOXL", "33.4"), ("SEMI", "8123.45"), ("SOFR", "0.0405")):
+            for inst, exp_val in (
+                ("TQQQ", "52.1"),
+                ("SOXL", "33.4"),
+                ("SEMI", "281.75"),
+                ("SOFR", "0.0405"),
+            ):
                 rec = by_inst[inst]
                 self.assertEqual(rec["vintage"], "live_retrieval")
                 self.assertEqual(rec["observation_class"], "live")
@@ -571,18 +645,20 @@ class LiveFeederAdaptersTest(unittest.TestCase):
                 )
                 self.assertEqual(hashlib.sha256(archived).hexdigest(), rec["raw_bytes_sha256"])
 
+            self.assertEqual(by_inst["SEMI"]["series_id"], "SOXX")
             self.assertTrue(by_inst["SEMI"]["disclosures"]["xsox_for_icesemit_substitution"])
+            self.assertEqual(by_inst["XNDX"]["series_id"], "QQQ")
 
             # Failures become missing-with-reason records, never raising or fabricating
             self.assertIsNone(by_inst["QQQ"]["normalized_value"])
             self.assertEqual(by_inst["QQQ"]["eligibility"]["reason"], "session_not_in_payload")
             self.assertIsNone(by_inst["XNDX"]["normalized_value"])
-            self.assertEqual(by_inst["XNDX"]["eligibility"]["reason"], "instrument_mismatch")
+            self.assertEqual(by_inst["XNDX"]["eligibility"]["reason"], "session_not_in_payload")
             self.assertIsNone(by_inst["TBILL_3M"]["normalized_value"])
-            self.assertEqual(by_inst["TBILL_3M"]["eligibility"]["reason"], "source_unavailable:treasury")
-            self.assertEqual(clk.sleeps, [20.0])
+            self.assertEqual(by_inst["TBILL_3M"]["eligibility"]["reason"], "source_unavailable:fred")
+            self.assertEqual(clk.sleeps, [])
 
-            # Revision rev=1 with SOFR 'R', Yahoo 429 throttle on XSOX, and verified Treasury endpoint
+            # Revision rev=1 with SOFR 'R', Tiingo 429 throttle on SOXX, and verified FRED T-1 vintage
             nyfed_rev = json.dumps(
                 {
                     "refRates": [
@@ -603,14 +679,12 @@ class LiveFeederAdaptersTest(unittest.TestCase):
                     return 200, tiingo_soxl_2026
                 if "/daily/QQQ/prices" in url:
                     return 200, tiingo_qqq_2026
-                if "%5EXNDX" in url:
-                    return 200, yahoo_xndx_ok
-                if "finance.yahoo.com" in url and "XSOX" in url:
-                    return 429, b"Edge: Too Many Requests"
+                if "/daily/SOXX/prices" in url:
+                    return 429, b"too many requests"
                 if "markets.newyorkfed.org" in url:
                     return 200, nyfed_rev
-                if "treasury.example.test" in url:
-                    return 200, b"Date,1 Mo,3 Mo,10 Yr\n2026-11-20,4.20,4.17,4.11\n"
+                if "fred.stlouisfed.org" in url:
+                    return 200, fred_dgs3mo
                 raise AssertionError(f"Unexpected URL: {url}")
 
             clk_rev1 = FakeClock(start=700.0)
@@ -624,11 +698,10 @@ class LiveFeederAdaptersTest(unittest.TestCase):
                 utc_clock=_ticking_utc_clock("2026-11-20", "22:32:00"),
                 calendar_spec=syn_cal_2026,
                 revision_seq=1,
-                treasury_endpoint="https://treasury.example.test/yield{year}.csv",
             )
             by_inst_rev1 = {r["instrument"]: r for r in records_rev1}
             self.assertEqual(by_inst_rev1["QQQ"]["normalized_value"], "511.25")
-            self.assertEqual(by_inst_rev1["XNDX"]["normalized_value"], "29500.5")
+            self.assertEqual(by_inst_rev1["XNDX"]["normalized_value"], "511.25")
             self.assertIsNone(by_inst_rev1["SEMI"]["normalized_value"])
             self.assertEqual(by_inst_rev1["SEMI"]["eligibility"]["reason"], "source_throttled")
             self.assertEqual(by_inst_rev1["SOFR"]["normalized_value"], "0.0394")
@@ -639,6 +712,11 @@ class LiveFeederAdaptersTest(unittest.TestCase):
             )
             self.assertEqual(by_inst_rev1["TBILL_3M"]["normalized_value"], "0.0417")
             self.assertTrue(by_inst_rev1["TBILL_3M"]["eligibility"]["eligible"])
+            self.assertEqual(by_inst_rev1["TBILL_3M"]["disclosures"]["vintage_lag"], "T-1")
+            self.assertEqual(
+                by_inst_rev1["TBILL_3M"]["disclosures"]["actual_effective_date"],
+                "2026-11-19",
+            )
             # Original rev0 archived SOFR bytes remain intact and verifiable
             read_verified_archived_bytes(
                 archive_dir,
@@ -659,7 +737,7 @@ class LiveFeederAdaptersTest(unittest.TestCase):
                 provider_for={s.instrument: "test_provider" for s in DEMO_SERIES},
                 missing_reason_for=lambda inst: (f"custom_missing:{inst}", {"note": inst}),
             )
-            self.assertEqual(len(recs), 6)
+            self.assertEqual(len(recs), 7)
             self.assertEqual(recs[0]["normalized_value"], "47.48")
             self.assertEqual(recs[1]["eligibility"]["reason"], "custom_missing:SOXL")
             self.assertEqual(recs[1]["disclosures"]["note"], "SOXL")
@@ -722,26 +800,20 @@ class LiveFeederAdaptersTest(unittest.TestCase):
     def test_per_provider_post_response_timestamps_enforce_decision_cutoff(self) -> None:
         # Item #2: each provider gets its own post-response UTC timestamp; crossing decision_cutoff fails late one
         tiingo_payload = json.dumps(
-            [{"date": "2025-11-21T00:00:00.000Z", "close": 47.48, "divCash": 0.0, "splitFactor": 1.0}]
+            [{"date": "2025-11-21T00:00:00.000Z", "close": 47.48, "adjClose": 47.48, "divCash": 0.0, "splitFactor": 1.0}]
         ).encode("utf-8")
-        yahoo_ok = _yahoo_index_payload("^XNDX", "2025-11-21", 29462.35)
-        yahoo_xsox = _yahoo_index_payload("XSOX", "2025-11-21", 8179.87)
         nyfed_ok = json.dumps(
             {"refRates": [{"effectiveDate": "2025-11-20", "type": "SOFR", "percentRate": 3.91, "revisionIndicator": ""}]}
         ).encode("utf-8")
-        treasury_ok = b"Date,3 Mo\n2025-11-20,3.90\n"
+        fred_ok = b"observation_date,DGS3MO\n2025-11-19,3.89\n2025-11-20,3.90\n"
 
         def scripted(url: str, headers: Mapping[str, str]) -> tuple[int, bytes]:
             if "/daily/" in url:
                 return 200, tiingo_payload
-            if "%5EXNDX" in url:
-                return 200, yahoo_ok
-            if "XSOX" in url:
-                return 200, yahoo_xsox
             if "markets.newyorkfed.org" in url:
                 return 200, nyfed_ok
-            if "treasury.example.test" in url:
-                return 200, treasury_ok
+            if "fred.stlouisfed.org" in url:
+                return 200, fred_ok
             return 404, b""
 
         # First 6 responses land before 23:00:00Z (18:00 EST); 7th response (TBILL_3M) lands at 23:00:05Z
@@ -766,7 +838,6 @@ class LiveFeederAdaptersTest(unittest.TestCase):
                 clock=clk.clock,
                 sleeper=clk.sleep,
                 utc_clock=lambda: next(per_call_times),
-                treasury_endpoint="https://treasury.example.test/yield{year}.csv",
                 session_close_utc="2025-11-21T21:00:00.000Z",
                 decision_cutoff_utc="2025-11-21T23:00:00.000Z",
             )

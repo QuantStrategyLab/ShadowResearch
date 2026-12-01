@@ -76,6 +76,8 @@ def load_effective_runtime_config(
         "decision_cutoff_et",
         "decision_cutoff_half_day_et",
         "commitment_deadline_et",
+        "fred_endpoint",
+        "tiingo_api_key_env",
         "treasury_endpoint",
         "yahoo_symbol_map",
         "ots_calendars",

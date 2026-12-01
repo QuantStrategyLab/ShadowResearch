@@ -34,6 +34,12 @@ from shadow.sizing import canonical_decimal_str
 VINTAGE_Y2 = "as-retrieved reconstruction; not point-in-time inputs"
 SOXL_PROXY_LABEL = "market-close proxy; NAV criterion unverified"
 XSOX_SUBSTITUTION_CUTOFF = "2021-08-25"
+NDX_PROXY_LABEL = "QQQ adjusted-close total-return proxy for Nasdaq-100 (XNDX)"
+SEMI_PROXY_LABEL = (
+    "SOXX adjusted-close total-return proxy for the NYSE (formerly ICE) "
+    "Semiconductor Index (XSOX/ICESEMIT)"
+)
+TBILL_SOURCE_SERIES = "FRED:DGS3MO"
 _NY_TZ = ZoneInfo("America/New_York")
 
 
@@ -94,10 +100,11 @@ class SeriesSpec(NamedTuple):
 DEMO_SERIES: tuple[SeriesSpec, ...] = (
     SeriesSpec("TQQQ", "TQQQ", "etf_tiingo"),
     SeriesSpec("SOXL", "SOXL", "etf_tiingo"),
-    SeriesSpec("XNDX", "XNDX", "idx_yahoo"),
-    SeriesSpec("SEMI", "XSOX", "idx_yahoo"),
+    SeriesSpec("QQQ", "QQQ", "etf_tiingo"),
+    SeriesSpec("XNDX", "QQQ", "idx_tiingo_tr"),
+    SeriesSpec("SEMI", "SOXX", "idx_tiingo_tr"),
     SeriesSpec("SOFR", "SOFR", "rate_sofr"),
-    SeriesSpec("TBILL_3M", "DTB3_PAR_3M", "rate_tbill"),
+    SeriesSpec("TBILL_3M", "DGS3MO", "rate_tbill_fred"),
 )
 
 
@@ -470,8 +477,11 @@ def select_tiingo_row(
     session_date: str,
     *,
     calendar_session: Mapping[str, object] | None = None,
+    price_field: str = "close",
 ) -> dict:
     """Parse Tiingo daily JSON array and return Official Close row (rejecting 23/5 overnight/T+1)."""
+    if price_field not in ("close", "adjClose"):
+        raise ValueError("tiingo_invalid_price_field")
     rows = json.loads(raw_bytes.decode("utf-8"))
     if not isinstance(rows, list):
         raise ValueError("tiingo_payload_not_list")
@@ -480,27 +490,63 @@ def select_tiingo_row(
         if not isinstance(row, dict):
             continue
         raw_date = str(row.get("date", ""))
-        if not raw_date.startswith(session_date) or row.get("close") is None:
+        if not raw_date.startswith(session_date) or row.get(price_field) is None:
             continue
         try:
             _validate_tiingo_official_close_row(row, session_date, calendar_session)
         except ValueError as exc:
             extended_err = str(exc)
             continue
-        if row.get("divCash") is None or row.get("splitFactor") is None:
-            raise ValueError("tiingo_missing_corporate_action_fields")
+        if price_field == "close":
+            if row.get("divCash") is None or row.get("splitFactor") is None:
+                raise ValueError("tiingo_missing_corporate_action_fields")
+            _parse_finite_decimal(row["divCash"], "tiingo_divCash")
+            _parse_finite_decimal(row["splitFactor"], "tiingo_splitFactor")
         _parse_finite_decimal(
-            row["close"],
-            "tiingo_close",
+            row[price_field],
+            f"tiingo_{price_field}",
             min_exclusive=Decimal("0"),
             max_inclusive=_MAX_MARKET_CLOSE_VALUE,
         )
-        _parse_finite_decimal(row["divCash"], "tiingo_divCash")
-        _parse_finite_decimal(row["splitFactor"], "tiingo_splitFactor")
         return row
     if extended_err is not None:
         raise ValueError(extended_err)
     raise ValueError("session_not_in_payload")
+
+
+def select_tiingo_adj_close_row(
+    raw_bytes: bytes,
+    session_date: str,
+    *,
+    calendar_session: Mapping[str, object] | None = None,
+) -> dict:
+    """Return the validated Tiingo adjusted-close row for session_date (carries publicationTimestamp)."""
+    return select_tiingo_row(
+        raw_bytes,
+        session_date,
+        calendar_session=calendar_session,
+        price_field="adjClose",
+    )
+
+
+def select_tiingo_adj_close(
+    raw_bytes: bytes,
+    session_date: str,
+    *,
+    calendar_session: Mapping[str, object] | None = None,
+) -> Decimal:
+    """Return the validated Tiingo adjusted-close total-return value for session_date."""
+    row = select_tiingo_adj_close_row(
+        raw_bytes,
+        session_date,
+        calendar_session=calendar_session,
+    )
+    return _parse_finite_decimal(
+        row["adjClose"],
+        "tiingo_adjClose",
+        min_exclusive=Decimal("0"),
+        max_inclusive=_MAX_MARKET_CLOSE_VALUE,
+    )
 
 
 def select_yahoo_close(
@@ -620,6 +666,68 @@ def select_treasury_tbill_row(raw_bytes: bytes, session_date: str) -> tuple[str,
     return best_date, best_rate
 
 
+def select_fred_rate_row(
+    raw_bytes: bytes,
+    session_date: str,
+    *,
+    series_id: str = "DGS3MO",
+    inclusive_session_date: bool = False,
+) -> tuple[str, Decimal]:
+    """Parse a keyless FRED ``fredgraph.csv`` series and return (Date_ISO, decimal_rate).
+
+    By default the row for ``session_date`` itself is excluded (the T-1 rule used by the
+    DGS3MO series behind TBILL_3M).  ``inclusive_session_date=True`` restores the DTB3
+    cross-check behaviour, which may select the query date when it is present.
+    """
+    if not series_id or not re.fullmatch(r"[A-Za-z0-9_]+", series_id):
+        raise ValueError("fred_invalid_series_id")
+    try:
+        text = raw_bytes.decode("utf-8-sig")
+    except UnicodeDecodeError as exc:
+        raise ValueError("fred_invalid_encoding") from exc
+
+    data_lines = [
+        ln for ln in text.splitlines() if ln.strip() and not ln.lstrip().startswith("#")
+    ]
+    if not data_lines:
+        raise ValueError("fred_empty_csv")
+    reader = csv.DictReader(io.StringIO("\n".join(data_lines)))
+    if reader.fieldnames is None:
+        raise ValueError("fred_missing_header")
+    cols = [c.strip() for c in reader.fieldnames]
+    date_col = "observation_date" if "observation_date" in cols else ("DATE" if "DATE" in cols else None)
+    if date_col is None or series_id not in cols:
+        raise ValueError("fred_missing_columns")
+
+    best_date: str | None = None
+    best_val: Decimal | None = None
+    for row in reader:
+        cleaned = {
+            k.strip(): (v.strip() if v is not None else "")
+            for k, v in row.items()
+            if k is not None
+        }
+        raw_d = cleaned.get(date_col, "")
+        raw_v = cleaned.get(series_id, "")
+        if not raw_d or raw_v in ("", ".", "N/A"):
+            continue
+        try:
+            iso_d = parse_flexible_iso_date(raw_d)
+            rate_dec = _parse_finite_decimal(raw_v, f"fred_{series_id.lower()}")
+        except ValueError as exc:
+            raise ValueError(f"fred_parse_error:{exc}") from exc
+        row_in_window = (
+            iso_d <= session_date if inclusive_session_date else iso_d < session_date
+        )
+        if row_in_window and (best_date is None or iso_d > best_date):
+            best_date = iso_d
+            best_val = rate_dec / Decimal("100")
+
+    if best_date is None or best_val is None:
+        raise ValueError("session_not_in_payload")
+    return best_date, best_val
+
+
 def _build_missing_record(
     *,
     inst: str,
@@ -719,6 +827,47 @@ def _record_from_verified_bytes(
             session_close_utc=session_close_utc,
         )
 
+    if kind == "idx_tiingo_tr":
+        row = select_tiingo_adj_close_row(verified_bytes, session_date, calendar_session=cal)
+        close_dec = _parse_finite_decimal(
+            row["adjClose"],
+            "tiingo_adjClose",
+            min_exclusive=Decimal("0"),
+            max_inclusive=_MAX_MARKET_CLOSE_VALUE,
+        )
+        disclosures: dict[str, object] = {
+            "proxy_label": NDX_PROXY_LABEL if inst == "XNDX" else SEMI_PROXY_LABEL,
+            "proxy_underlying": "QQQ" if inst == "XNDX" else "SOXX",
+            "proxy_basis": "adjusted_close_total_return",
+        }
+        if inst == "SEMI" and session_date >= XSOX_SUBSTITUTION_CUTOFF:
+            disclosures["xsox_for_icesemit_substitution"] = True
+            disclosures["substitution_note"] = (
+                "post-2021-08-25 XSOX/ICESEMIT index successor; SOXX tracks the "
+                "NYSE (formerly ICE) Semiconductor Index"
+            )
+        return _build_mkt_record(
+            instrument=inst,
+            provider=provider,
+            series_id=series_id,
+            price_basis="gross_total_return",
+            units="USD/share",
+            effective_session=session_date,
+            source_publication_time_utc=row.get("publicationTimestamp"),
+            retrieval_time_utc=retrieval_time_utc,
+            calendar_session=cal,
+            vintage=vintage,
+            observation_class=observation_class,
+            raw_bytes_ref=ref,
+            raw_bytes_sha256=digest,
+            normalized_value=canonical_decimal_str(close_dec),
+            is_modelled=False,
+            disclosures=disclosures,
+            revision_seq=revision_seq,
+            decision_cutoff_utc=decision_cutoff_utc,
+            session_close_utc=session_close_utc,
+        )
+
     if kind == "idx_yahoo":
         close_dec = select_yahoo_close(verified_bytes, session_date, calendar_session=cal)
         disclosures: dict[str, object] = {}
@@ -785,6 +934,45 @@ def _record_from_verified_bytes(
             session_close_utc=session_close_utc,
         )
 
+    if kind == "rate_tbill_fred":
+        eff_date, rate_dec = select_fred_rate_row(
+            verified_bytes, session_date, series_id=TBILL_SOURCE_SERIES.split(":", 1)[1]
+        )
+        expected_prior = expected_prior_sofr_business_day(session_date, calendar_spec=calendar_spec)
+        is_fresh_tbill = eff_date == expected_prior
+        tbill_lag = "T-1" if is_fresh_tbill else "stale"
+        tbill_reason = None if is_fresh_tbill else "tbill_stale_effective_date"
+        return _build_mkt_record(
+            instrument=inst,
+            provider=provider,
+            series_id=series_id,
+            price_basis="tbill_3m_days_365",
+            units="annual_rate_decimal",
+            effective_session=eff_date,
+            source_publication_time_utc=None,
+            retrieval_time_utc=retrieval_time_utc,
+            calendar_session=cal,
+            vintage=vintage,
+            observation_class=observation_class,
+            raw_bytes_ref=ref,
+            raw_bytes_sha256=digest,
+            normalized_value=canonical_decimal_str(rate_dec),
+            is_modelled=False,
+            disclosures={
+                "accrual_basis": "days/365",
+                "tbill_effective_lag": tbill_lag,
+                "vintage_lag": tbill_lag,
+                "lag_rule": "T-1 prior business day (same rule as SOFR)",
+                "source_series": TBILL_SOURCE_SERIES,
+                "actual_effective_date": eff_date,
+                "expected_prior_business_day": expected_prior,
+            },
+            revision_seq=revision_seq,
+            missing_reason=tbill_reason,
+            decision_cutoff_utc=decision_cutoff_utc,
+            session_close_utc=session_close_utc,
+        )
+
     if kind == "rate_tbill":
         eff_date, rate_dec = select_treasury_tbill_row(verified_bytes, session_date)
         expected_prior = expected_prior_sofr_business_day(session_date, calendar_spec=calendar_spec)
@@ -827,7 +1015,11 @@ def _infer_series_kind(rec: dict) -> str | None:
     provider = str(rec.get("provider", ""))
     inst = str(rec.get("instrument", ""))
     if provider.startswith("tiingo"):
+        if inst in ("XNDX", "SEMI"):
+            return "idx_tiingo_tr"
         return "etf_tiingo"
+    if provider.startswith("fred"):
+        return "rate_tbill_fred"
     if provider.startswith("yahoo"):
         return "idx_yahoo"
     if provider.startswith("nyfed"):
@@ -839,11 +1031,11 @@ def _infer_series_kind(rec: dict) -> str | None:
     if inst in ("TQQQ", "SOXL", "QQQ"):
         return "etf_tiingo"
     if inst in ("XNDX", "SEMI"):
-        return "idx_yahoo"
+        return "idx_tiingo_tr"
     if inst == "SOFR":
         return "rate_sofr"
     if inst == "TBILL_3M":
-        return "rate_tbill"
+        return "rate_tbill_fred"
     return None
 
 
@@ -896,6 +1088,12 @@ def verify_market_record_raw_integrity(
                 return False, f"effective_session_mismatch:{rec.get('instrument')}:{eff_sess}!={session_date}"
             row = select_tiingo_row(verified, eff_sess, calendar_session=calendar_session)
             rederived = canonical_decimal_str(Decimal(str(row["close"])))
+        elif kind == "idx_tiingo_tr":
+            if session_date is not None and eff_sess != session_date:
+                return False, f"effective_session_mismatch:{rec.get('instrument')}:{eff_sess}!={session_date}"
+            rederived = canonical_decimal_str(
+                select_tiingo_adj_close(verified, eff_sess, calendar_session=calendar_session)
+            )
         elif kind == "idx_yahoo":
             if session_date is not None and eff_sess != session_date:
                 return False, f"effective_session_mismatch:{rec.get('instrument')}:{eff_sess}!={session_date}"
@@ -910,6 +1108,19 @@ def verify_market_record_raw_integrity(
             else:
                 entry = _select_sofr_entry_for_effective_date(verified, eff_sess)
             rederived = canonical_decimal_str(Decimal(str(entry["percentRate"])) / Decimal("100"))
+        elif kind == "rate_tbill_fred":
+            if session_date is not None:
+                target = session_date
+            else:
+                # Re-derive an archived T-1 record without an explicit session date by using
+                # the day after its effective session as the exclusive upper bound.
+                target = (date.fromisoformat(eff_sess) + timedelta(days=1)).isoformat()
+            eff_date, rate_dec = select_fred_rate_row(
+                verified, target, series_id=str(rec.get("series_id") or "DGS3MO")
+            )
+            if eff_date != eff_sess:
+                return False, f"tbill_effective_session_mismatch:{eff_date}!={eff_sess}"
+            rederived = canonical_decimal_str(rate_dec)
         elif kind == "rate_tbill":
             target = session_date if session_date is not None else eff_sess
             eff_date, rate_dec = select_treasury_tbill_row(verified, target)
@@ -1029,7 +1240,7 @@ def emit_market_records_from_payloads(
                 else:
                     rel = f"rev{eff_revision_seq}_{base_rel}"
             else:
-                ext = "csv" if kind == "rate_tbill" else "json"
+                ext = "csv" if kind in ("rate_tbill", "rate_tbill_fred") else "json"
                 rel = f"rev{eff_revision_seq}_{provider}_{inst.lower()}_{session_date}.{ext}"
 
             existing_path = a_dir / rel
@@ -1069,6 +1280,12 @@ def emit_market_records_from_payloads(
                 not in (
                     "session_not_in_payload",
                     "tiingo_missing_corporate_action_fields",
+                    "tiingo_missing_adjusted_close",
+                    "tiingo_payload_not_list",
+                    "fred_empty_csv",
+                    "fred_missing_header",
+                    "fred_missing_columns",
+                    "fred_invalid_encoding",
                     "extended_hours_overnight_rejected",
                     "next_trade_date_contamination",
                     "yahoo_invalid_timestamp",
@@ -1082,6 +1299,7 @@ def emit_market_records_from_payloads(
                         "oversized_numeric:",
                         "out_of_bounds_numeric:",
                         "out_of_range_numeric:",
+                        "fred_parse_error:",
                     )
                 )
             ):
@@ -1129,24 +1347,49 @@ def emit_market_records_from_fixtures(
         "TQQQ": f"tiingo_tqqq_{session_date}.json",
         "SOXL": f"tiingo_soxl_{session_date}.json",
         "QQQ": f"tiingo_qqq_{session_date}.json",
-        "XNDX": f"yahoo_xndx_{session_date}.json",
-        "SEMI": f"yahoo_xsox_{session_date}.json",
+        "XNDX": f"tiingo_qqq_{session_date}.json",
+        "SEMI": f"tiingo_soxx_{session_date}.json",
         "SOFR": sofr_filename or f"nyfed_sofr_{session_date}.json",
-        "TBILL_3M": f"treasury_tbill_{session_date}.csv",
+        "TBILL_3M": f"fred_dgs3mo_{session_date}.csv",
     }
     providers = {
         "TQQQ": "tiingo_fixture",
         "SOXL": "tiingo_fixture",
         "QQQ": "tiingo_fixture",
-        "XNDX": "yahoo_fixture",
-        "SEMI": "yahoo_fixture",
+        "XNDX": "tiingo_fixture",
+        "SEMI": "tiingo_fixture",
         "SOFR": "nyfed_fixture",
-        "TBILL_3M": "treasury_fixture",
+        "TBILL_3M": "fred_fixture",
     }
+    # Legacy Yahoo/Treasury fixture names remain available for explicit legacy SeriesSpecs,
+    # but the production/drill series set never uses them.
     payloads: dict[str, bytes | None] = {}
+    per_inst_names: dict[str, str] = {}
+    per_inst_providers: dict[str, str] = {}
     for spec_item in series:
-        inst = spec_item[0] if isinstance(spec_item, tuple) else spec_item.instrument
-        fpath = f_dir / fixture_names[inst]
+        if isinstance(spec_item, tuple):
+            inst, _series_id, kind = spec_item[0], spec_item[1], spec_item[2]
+        else:
+            inst, kind = spec_item.instrument, spec_item.kind
+        if kind == "idx_yahoo":
+            fname = f"yahoo_{inst.lower()}_{session_date}.json"
+            prov = "yahoo_fixture"
+        elif kind == "rate_tbill":
+            fname = f"treasury_tbill_{session_date}.csv"
+            prov = "treasury_fixture"
+        elif kind == "idx_tiingo_tr":
+            dedicated = f"tiingo_{inst.lower()}_{session_date}.json"
+            fname = dedicated if (f_dir / dedicated).is_file() else fixture_names[inst]
+            prov = "tiingo_fixture"
+        elif kind == "rate_tbill_fred":
+            fname = fixture_names[inst]
+            prov = "fred_fixture"
+        else:
+            fname = fixture_names.get(inst, f"{inst.lower()}_{session_date}.bin")
+            prov = providers.get(inst, "fixture")
+        per_inst_names[inst] = fname
+        per_inst_providers[inst] = prov
+        fpath = f_dir / fname
         payloads[inst] = fpath.read_bytes() if fpath.is_file() else None
 
     return emit_market_records_from_payloads(
@@ -1159,13 +1402,13 @@ def emit_market_records_from_fixtures(
         revision_seq=revision_seq,
         vintage="recorded_fixture",
         observation_class="synthetic",
-        provider_for=providers,
-        missing_reason_for={inst: f"missing_fixture:{fname}" for inst, fname in fixture_names.items()},
+        provider_for=per_inst_providers,
+        missing_reason_for={inst: f"missing_fixture:{fname}" for inst, fname in per_inst_names.items()},
         missing_disclosures_for={
-            inst: {"missing_fixture": fname} for inst, fname in fixture_names.items()
+            inst: {"missing_fixture": fname} for inst, fname in per_inst_names.items()
         },
         archive_name_for={
-            inst: f"rev{revision_seq}_{fname}" for inst, fname in fixture_names.items()
+            inst: f"rev{revision_seq}_{fname}" for inst, fname in per_inst_names.items()
         },
         decision_cutoff_utc=decision_cutoff_utc,
         session_close_utc=session_close_utc,
@@ -1494,8 +1737,11 @@ def extract_prior_close_from_tiingo_bytes(
     *,
     calendar_session: Mapping[str, object] | None = None,
     target_prior_date: str | None = None,
+    price_field: str = "close",
 ) -> str | None:
     """Return valid prior-session close string from Tiingo JSON matching target_prior_date (or latest < session_date)."""
+    if price_field not in ("close", "adjClose"):
+        return None
     try:
         rows = json.loads(raw_bytes.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError):
@@ -1508,7 +1754,7 @@ def extract_prior_close_from_tiingo_bytes(
             continue
         raw_date = str(row.get("date", ""))
         row_d = raw_date[:10]
-        if len(row_d) != 10 or row.get("close") is None:
+        if len(row_d) != 10 or row.get(price_field) is None:
             continue
         if target_prior_date is not None:
             if row_d != target_prior_date:
@@ -1523,8 +1769,8 @@ def extract_prior_close_from_tiingo_bytes(
             )
             _validate_tiingo_official_close_row(row, row_d, row_cal)
             close_dec = _parse_finite_decimal(
-                row["close"],
-                "tiingo_prior_close",
+                row[price_field],
+                "tiingo_prior_adj_close" if price_field == "adjClose" else "tiingo_prior_close",
                 min_exclusive=Decimal("0"),
                 max_inclusive=_MAX_MARKET_CLOSE_VALUE,
             )

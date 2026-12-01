@@ -8,13 +8,14 @@ import sys
 import tempfile
 import unittest
 from datetime import datetime, timezone
+from decimal import Decimal
 from pathlib import Path
 
 _SRC = str(Path(__file__).resolve().parents[1] / "src")
 if _SRC not in sys.path:
     sys.path.insert(0, _SRC)
 
-from shadow.calendar_consumer import resolve_session
+from shadow.calendar_consumer import load_spec, resolve_session
 from shadow.feeder import (
     FeederIntegrityError,
     SOXL_PROXY_LABEL,
@@ -27,6 +28,7 @@ from shadow.feeder import (
     expected_prior_sofr_business_day,
     read_verified_archived_bytes,
     run_reconstruction_window,
+    select_fred_rate_row,
     select_nyfed_sofr_entry,
     select_tiingo_row,
     select_treasury_tbill_row,
@@ -44,7 +46,7 @@ Y2_OVERLAP_DIR = REPO_ROOT / "tests" / "fixtures" / "y2overlap"
 class FeederTest(unittest.TestCase):
     """Verify fixture archival, digest integrity, revisions, and Y2 reconstruction."""
 
-    def test_recorded_fixtures_raw_bytes_and_sofr_revision(self) -> None:
+    def test_synthetic_fixtures_raw_bytes_and_sofr_revision(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             archive_dir = Path(tmpdir) / "archive"
             recs_v0 = emit_market_records_from_fixtures(
@@ -53,7 +55,7 @@ class FeederTest(unittest.TestCase):
                 retrieval_time_utc="2025-11-21T21:30:00.000Z",
                 archive_dir=archive_dir,
             )
-            self.assertEqual(len(recs_v0), 6)
+            self.assertEqual(len(recs_v0), 7)
             for rec in recs_v0:
                 self.assertTrue(rec["eligibility"]["eligible"], rec)
                 raw = read_verified_archived_bytes(
@@ -68,6 +70,17 @@ class FeederTest(unittest.TestCase):
             self.assertTrue(by_inst["SEMI"]["disclosures"]["xsox_for_icesemit_substitution"])
             self.assertEqual(by_inst["SOFR"]["normalized_value"], "0.0391")
             self.assertEqual(by_inst["SOFR"]["disclosures"]["accrual_basis"], "days/365")
+            self.assertEqual(by_inst["XNDX"]["series_id"], "QQQ")
+            self.assertEqual(by_inst["XNDX"]["normalized_value"], "510.12")
+            self.assertEqual(by_inst["XNDX"]["units"], "USD/share")
+            self.assertEqual(by_inst["XNDX"]["disclosures"]["proxy_underlying"], "QQQ")
+            self.assertEqual(by_inst["SEMI"]["series_id"], "SOXX")
+            self.assertEqual(by_inst["SEMI"]["normalized_value"], "281.75")
+            self.assertEqual(by_inst["SEMI"]["units"], "USD/share")
+            self.assertEqual(by_inst["TBILL_3M"]["series_id"], "DGS3MO")
+            self.assertEqual(by_inst["TBILL_3M"]["normalized_value"], "0.039")
+            self.assertEqual(by_inst["TBILL_3M"]["disclosures"]["vintage_lag"], "T-1")
+            self.assertEqual(by_inst["TBILL_3M"]["disclosures"]["source_series"], "FRED:DGS3MO")
 
             # Revision appends a new record with a new digest and preserves original v0 raw bytes
             recs_v1 = emit_market_records_from_fixtures(
@@ -550,6 +563,83 @@ class FeederTest(unittest.TestCase):
             )
             self.assertFalse(ok_stale)
             self.assertEqual(err_stale, "stale_effective_session")
+
+
+    def test_proxy_series_carry_publication_timestamp_and_fail_decision_cutoff(self) -> None:
+        """Review blocker #1: XNDX/SEMI must not drop Tiingo publicationTimestamp."""
+        payload = json.dumps(
+            [
+                {
+                    "date": "2025-11-21T00:00:00.000Z",
+                    "close": 509.80,
+                    "adjClose": 510.12,
+                    "divCash": 0.32,
+                    "splitFactor": 1.0,
+                    "publicationTimestamp": "2025-11-21T23:05:00Z",
+                }
+            ]
+        ).encode("utf-8")
+        for inst, series_id in (("XNDX", "QQQ"), ("SEMI", "SOXX")):
+            with tempfile.TemporaryDirectory() as tmpdir:
+                rec = emit_market_records_from_payloads(
+                    (SeriesSpec(inst, series_id, "idx_tiingo_tr"),),
+                    {inst: payload},
+                    session_date="2025-11-21",
+                    retrieval_time_utc="2025-11-21T22:30:00.000Z",
+                    decision_cutoff_utc="2025-11-21T23:00:00.000Z",
+                    archive_dir=Path(tmpdir) / f"arch_{inst}",
+                    vintage="live_retrieval",
+                    observation_class="live",
+                    provider_for={inst: "tiingo"},
+                    missing_reason_for=lambda _inst: "missing",
+                )[0]
+                self.assertEqual(rec["source_publication_time_utc"], "2025-11-21T23:05:00Z")
+                self.assertEqual(rec["units"], "USD/share")
+                self.assertEqual(rec["normalized_value"], "510.12")
+                self.assertFalse(rec["eligibility"]["eligible"])
+                self.assertEqual(
+                    rec["eligibility"]["reason"], "publication_after_decision_cutoff"
+                )
+
+    def test_fred_dgs3mo_excludes_session_row_and_selects_t_minus_1(self) -> None:
+        """Review finding #3: T-0 row must be excluded before selecting latest < session date."""
+        payload = (
+            b"observation_date,DGS3MO\n"
+            b"2026-01-02,4.35\n"
+            b"2026-01-05,4.32\n"
+        )
+        effective_date, rate = select_fred_rate_row(payload, "2026-01-05")
+        self.assertEqual(effective_date, "2026-01-02")
+        self.assertEqual(rate, Decimal("0.0435"))
+
+        spec_v2 = load_spec(REPO_ROOT / "specs" / "csa22-v2")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            rec = emit_market_records_from_payloads(
+                (SeriesSpec("TBILL_3M", "DGS3MO", "rate_tbill_fred"),),
+                {"TBILL_3M": payload},
+                session_date="2026-01-05",
+                retrieval_time_utc="2026-01-05T22:30:00.000Z",
+                decision_cutoff_utc="2026-01-05T23:00:00.000Z",
+                archive_dir=Path(tmpdir) / "arch",
+                calendar_spec=spec_v2,
+                vintage="live_retrieval",
+                observation_class="live",
+                provider_for={"TBILL_3M": "fred"},
+                missing_reason_for=lambda _inst: "missing",
+            )[0]
+            self.assertTrue(rec["eligibility"]["eligible"], rec["eligibility"])
+            self.assertEqual(rec["effective_session"], "2026-01-02")
+            self.assertEqual(rec["normalized_value"], "0.0435")
+            self.assertEqual(rec["disclosures"]["vintage_lag"], "T-1")
+            archive_dir = Path(tmpdir) / "arch"
+            ok_with_session, err_with_session = verify_market_record_raw_integrity(
+                archive_dir, rec, session_date="2026-01-05"
+            )
+            self.assertTrue(ok_with_session, err_with_session)
+            ok_without_session, err_without_session = verify_market_record_raw_integrity(
+                archive_dir, rec
+            )
+            self.assertTrue(ok_without_session, err_without_session)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,5 @@
+# synthetic FRED DGS3MO fixture (3-month Treasury constant maturity, T-1 vintage)
+observation_date,DGS3MO
+2025-11-18,3.92
+2025-11-19,3.91
+2025-11-20,3.90
