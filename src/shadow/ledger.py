@@ -1294,7 +1294,7 @@ def check_forward_clock_credit(
         )
         is_sh2_prod_chain = isinstance(first_body, dict) and (
             first_body.get("calendar_version") == "csa22-v2"
-            or first_body.get("chain_id") == "prod-sh2-v1"
+            or str(first_body.get("chain_id", "")).startswith("prod-sh2-")
             or first_body.get("ledger_mode") == "stage_n_production"
         )
         if is_sh2_prod_chain:

@@ -139,22 +139,49 @@ def _build_two_day_payloads(
     out: dict[str, bytes] = {}
     for sym, prev_px, cur_px in (("TQQQ", 49.0, 50.0), ("SOXL", 39.5, 40.0), ("QQQ", 492.0, 495.0)):
         cur_split = tqqq_split if sym == "TQQQ" else 1.0
+        prev_adj = prev_px
+        cur_adj = cur_px
+        if sym == "QQQ" and xndx_ret_override is not None:
+            # QQQ adjusted close is the XNDX Nasdaq-100 total-return proxy input.
+            cur_adj = round(cur_px * (1.0 + xndx_ret_override), 4)
         out[sym] = json.dumps(
             [
                 {
                     "date": f"{prev_ds}T00:00:00.000Z",
                     "close": prev_px,
+                    "adjClose": prev_adj,
                     "divCash": 0.0,
                     "splitFactor": 1.0,
                 },
                 {
                     "date": f"{session_date}T00:00:00.000Z",
                     "close": cur_px,
+                    "adjClose": cur_adj,
                     "divCash": 0.0,
                     "splitFactor": cur_split,
                 },
             ]
         ).encode("utf-8")
+
+    # SEMI total-return proxy: SOXX adjusted close on the same Tiingo daily shape.
+    out["SOXX"] = json.dumps(
+        [
+            {
+                "date": f"{prev_ds}T00:00:00.000Z",
+                "close": 320.0,
+                "adjClose": 320.0,
+                "divCash": 0.0,
+                "splitFactor": 1.0,
+            },
+            {
+                "date": f"{session_date}T00:00:00.000Z",
+                "close": 325.0,
+                "adjClose": 325.0,
+                "divCash": 0.0,
+                "splitFactor": 1.0,
+            },
+        ]
+    ).encode("utf-8")
 
     ts_prev = int(
         datetime.strptime(f"{prev_ds} 16:00", "%Y-%m-%d %H:%M").replace(tzinfo=_NY_TZ).timestamp()
@@ -191,6 +218,23 @@ def _build_two_day_payloads(
 
     out["SOFR"] = json.dumps(
         {"refRates": [{"effectiveDate": sofr_eff, "type": "SOFR", "percentRate": 4.35}]}
+    ).encode("utf-8")
+    # FRED DGS3MO vintage: T-1 only; do not publish the decision session's own rate.
+    fred_dates = [sofr_eff]
+    cursor = date.fromisoformat(sofr_eff)
+    for _ in range(3):
+        cursor = date.fromisoformat(
+            expected_prior_sofr_business_day(cursor.isoformat(), calendar_spec=spec)
+        )
+        fred_dates.append(cursor.isoformat())
+    fred_dates = sorted(set(fred_dates))
+    fred_rates = ["4.34", "4.35", "4.36", "4.37", "4.38", "4.39"]
+    out["FRED_DGS3MO"] = (
+        "observation_date,DGS3MO\n"
+        + "\n".join(
+            f"{d},{fred_rates[min(i, len(fred_rates) - 1)]}" for i, d in enumerate(fred_dates)
+        )
+        + "\n"
     ).encode("utf-8")
     out["TBILL_3M"] = (
         f"Date,1 Mo,3 Mo\n{prev_ds},4.38,4.42\n{session_date},4.40,4.45\n".encode("utf-8")
@@ -239,6 +283,8 @@ def build_live_mock_transport(
                 return 200, _filter_tiingo_payload_by_url(payloads["SOXL"], url)
             if "/qqq/" in low_url:
                 return 200, _filter_tiingo_payload_by_url(payloads["QQQ"], url)
+            if "/soxx/" in low_url:
+                return 200, _filter_tiingo_payload_by_url(payloads["SOXX"], url)
         if "finance.yahoo.com" in low_url:
             if "xndx" in low_url:
                 return 200, payloads["XNDX"]
@@ -246,6 +292,8 @@ def build_live_mock_transport(
                 return 200, payloads["SEMI"]
         if "markets.newyorkfed.org" in low_url:
             return 200, payloads["SOFR"]
+        if "fred.stlouisfed.org" in low_url:
+            return 200, payloads["FRED_DGS3MO"]
         if "treasury.gov" in low_url:
             return 200, payloads["TBILL_3M"]
         return 404, b"not_found"
@@ -269,9 +317,11 @@ def _build_session_fixture_files(
     (fixture_dir / f"tiingo_tqqq_{session_date}.json").write_bytes(payloads["TQQQ"])
     (fixture_dir / f"tiingo_soxl_{session_date}.json").write_bytes(payloads["SOXL"])
     (fixture_dir / f"tiingo_qqq_{session_date}.json").write_bytes(payloads["QQQ"])
+    (fixture_dir / f"tiingo_soxx_{session_date}.json").write_bytes(payloads["SOXX"])
     (fixture_dir / f"yahoo_xndx_{session_date}.json").write_bytes(payloads["XNDX"])
     (fixture_dir / f"yahoo_xsox_{session_date}.json").write_bytes(payloads["SEMI"])
     (fixture_dir / f"nyfed_sofr_{session_date}.json").write_bytes(payloads["SOFR"])
+    (fixture_dir / f"fred_dgs3mo_{session_date}.csv").write_bytes(payloads["FRED_DGS3MO"])
     (fixture_dir / f"treasury_tbill_{session_date}.csv").write_bytes(payloads["TBILL_3M"])
 
 

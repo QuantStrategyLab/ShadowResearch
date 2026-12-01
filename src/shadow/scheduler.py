@@ -28,6 +28,7 @@ from shadow.calendar_consumer import (
 from shadow.evaluator import REQUIRED_MARKET_SERIES, StubEvaluator, StubProductionForbiddenError
 from shadow.feeder import (
     SOXL_PROXY_LABEL,
+    expected_prior_sofr_business_day,
     emit_market_records_from_fixtures,
     extract_prior_close_from_tiingo_bytes,
     extract_prior_close_from_yahoo_bytes,
@@ -35,8 +36,7 @@ from shadow.feeder import (
     verify_market_record_raw_integrity,
 )
 from shadow.feeder_live import (
-    DEFAULT_TREASURY_URL_TEMPLATE,
-    DEFAULT_YAHOO_SYMBOL_MAP,
+    FRED_DGS3MO_URL,
     LIVE_SERIES,
     Transport,
     emit_live_market_records,
@@ -95,6 +95,13 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_SCHEDULER_CONFIG_PATH = REPO_ROOT / "config" / "drill-scheduler.json"
 DEFAULT_PRODUCTION_CONFIG_PATH = REPO_ROOT / "config" / "production-scheduler.json"
 DEFAULT_DEPLOY_DIR = REPO_ROOT / "deploy" / "scheduler"
+PRODUCTION_CONFIG_SCHEMA_VERSION = "sh2-production-scheduler-v2"
+PRODUCTION_CONFIG_CHAIN_ID = "prod-sh2-v2"
+DRILL_CONFIG_SCHEMA_VERSION = "sh1-drill-scheduler-v2"
+_LIVE_SERIES_BY_SCHEMA_VERSION = {
+    PRODUCTION_CONFIG_SCHEMA_VERSION: LIVE_SERIES,
+    DRILL_CONFIG_SCHEMA_VERSION: LIVE_SERIES,
+}
 _NY_TZ = ZoneInfo("America/New_York")
 _STRICT_HHMM_RE = re.compile(r"^[0-9]{2}:[0-9]{2}$", re.ASCII)
 _ALLOWED_SESSION_INPUT_KEYS = frozenset(
@@ -130,6 +137,24 @@ class DrillOnlyViolationError(RuntimeError):
     """Raised if scheduler configuration or call attempts production / CLK-01 execution."""
 
 
+class ProductionConfigIdentityError(DrillOnlyViolationError, ValueError):
+    """Raised when a production config is not the validated v2 schema/chain pair."""
+
+
+def _require_production_v2_identity(schema_version: object, chain_id: object) -> None:
+    """Fail closed unless a production config is exactly the validated v2 schema/chain pair."""
+    if (
+        schema_version != PRODUCTION_CONFIG_SCHEMA_VERSION
+        or chain_id != PRODUCTION_CONFIG_CHAIN_ID
+    ):
+        raise ProductionConfigIdentityError(
+            "unsupported_production_config_identity:"
+            f"schema_version={schema_version!r},chain_id={chain_id!r};"
+            f"required schema_version={PRODUCTION_CONFIG_SCHEMA_VERSION!r},"
+            f"chain_id={PRODUCTION_CONFIG_CHAIN_ID!r}"
+        )
+
+
 class CalendarCoverageError(ValueError):
     """Raised when requested session/window exceeds configured calendar spec coverage."""
 
@@ -148,15 +173,17 @@ class DrillSchedulerConfig:
     decision_cutoff_et: str = "18:00"
     decision_cutoff_half_day_et: str = "15:00"
     commitment_deadline_et: str = "23:30"
-    treasury_endpoint: str = DEFAULT_TREASURY_URL_TEMPLATE
+    treasury_endpoint: str | None = None
     yahoo_symbol_map: dict[str, str] | None = None
+    fred_endpoint: str = FRED_DGS3MO_URL
+    tiingo_api_key_env: str = "TIINGO_API_KEY"
     ots_calendars: tuple[str, ...] = DEFAULT_OTS_CALENDARS
     ots_timeout_seconds: float = 10.0
     max_footprint_bytes: int = 2 * 1024 * 1024 * 1024
     log_retention_days: int = 30
     log_max_bytes: int = 50 * 1024 * 1024
     resource_caps: dict[str, object] | None = None
-    schema_version: str = "sh1-drill-scheduler-v1"
+    schema_version: str = "sh1-drill-scheduler-v2"
     production_mode_forbidden: bool = True
     production_chain_locked: bool | None = None
     deployment_target: str | None = None
@@ -174,6 +201,22 @@ class DrillSchedulerConfig:
             "commitment_deadline_et",
         ):
             _parse_strict_hhmm(getattr(self, fname), field_name=fname)
+
+
+def _select_live_series_for_config(cfg: DrillSchedulerConfig) -> tuple:
+    """Return the LIVE_SERIES bound to the validated config schema, never a fallback default."""
+    if cfg.mode == "production":
+        _require_production_v2_identity(cfg.schema_version, cfg.chain_id)
+    elif cfg.mode != "drill":
+        raise DrillOnlyViolationError(f"unsupported_scheduler_mode:{cfg.mode!r}")
+    series = _LIVE_SERIES_BY_SCHEMA_VERSION.get(cfg.schema_version)
+    if series is None:
+        raise ProductionConfigIdentityError(
+            "unsupported_scheduler_schema_version:"
+            f"{cfg.schema_version!r};"
+            f"supported={sorted(_LIVE_SERIES_BY_SCHEMA_VERSION)}"
+        )
+    return series
 
 
 def load_scheduler_config(config_path: str | Path | None = None) -> DrillSchedulerConfig:
@@ -212,15 +255,21 @@ def load_scheduler_config(config_path: str | Path | None = None) -> DrillSchedul
         decision_cutoff_et=validated_times["decision_cutoff_et"],
         decision_cutoff_half_day_et=validated_times["decision_cutoff_half_day_et"],
         commitment_deadline_et=validated_times["commitment_deadline_et"],
-        treasury_endpoint=str(raw.get("treasury_endpoint", DEFAULT_TREASURY_URL_TEMPLATE)),
-        yahoo_symbol_map=dict(raw.get("yahoo_symbol_map", DEFAULT_YAHOO_SYMBOL_MAP)),
+        treasury_endpoint=(
+            str(raw["treasury_endpoint"]) if raw.get("treasury_endpoint") is not None else None
+        ),
+        yahoo_symbol_map=(
+            dict(raw["yahoo_symbol_map"]) if raw.get("yahoo_symbol_map") is not None else None
+        ),
+        fred_endpoint=str(raw.get("fred_endpoint", FRED_DGS3MO_URL)),
+        tiingo_api_key_env=str(raw.get("tiingo_api_key_env", "TIINGO_API_KEY")),
         ots_calendars=tuple(raw.get("ots_calendars", DEFAULT_OTS_CALENDARS)),
         ots_timeout_seconds=float(raw.get("ots_timeout_seconds", 10.0)),
         max_footprint_bytes=int(raw.get("max_footprint_bytes", 2 * 1024 * 1024 * 1024)),
         log_retention_days=int(raw.get("log_retention_days", 30)),
         log_max_bytes=int(raw.get("log_max_bytes", 50 * 1024 * 1024)),
         resource_caps=dict(raw.get("resource_caps", {})),
-        schema_version=str(raw.get("schema_version", "sh1-drill-scheduler-v1")),
+        schema_version=str(raw.get("schema_version", "sh1-drill-scheduler-v2")),
         production_mode_forbidden=bool(raw.get("production_mode_forbidden", True)),
         production_chain_locked=raw.get("production_chain_locked"),
         deployment_target=raw.get("deployment_target"),
@@ -255,6 +304,7 @@ def load_production_scheduler_config(config_path: str | Path | None = None) -> D
         raise ValueError("Production scheduler configuration JSON must be an object")
     if raw.get("mode") != "production":
         raise DrillOnlyViolationError("Production scheduler config MUST specify mode='production'")
+    _require_production_v2_identity(raw.get("schema_version"), raw.get("chain_id"))
     clk01_active = _require_strict_bool(raw, "clk01_active")
     production_chain_locked = _require_strict_bool(raw, "production_chain_locked")
     production_mode_forbidden = _require_strict_bool(raw, "production_mode_forbidden", default=False)
@@ -294,15 +344,21 @@ def load_production_scheduler_config(config_path: str | Path | None = None) -> D
         decision_cutoff_et=validated_times["decision_cutoff_et"],
         decision_cutoff_half_day_et=validated_times["decision_cutoff_half_day_et"],
         commitment_deadline_et=validated_times["commitment_deadline_et"],
-        treasury_endpoint=str(raw.get("treasury_endpoint", DEFAULT_TREASURY_URL_TEMPLATE)),
-        yahoo_symbol_map=dict(raw.get("yahoo_symbol_map", DEFAULT_YAHOO_SYMBOL_MAP)),
+        treasury_endpoint=(
+            str(raw["treasury_endpoint"]) if raw.get("treasury_endpoint") is not None else None
+        ),
+        yahoo_symbol_map=(
+            dict(raw["yahoo_symbol_map"]) if raw.get("yahoo_symbol_map") is not None else None
+        ),
+        fred_endpoint=str(raw.get("fred_endpoint", FRED_DGS3MO_URL)),
+        tiingo_api_key_env=str(raw.get("tiingo_api_key_env", "TIINGO_API_KEY")),
         ots_calendars=tuple(raw.get("ots_calendars", DEFAULT_OTS_CALENDARS)),
         ots_timeout_seconds=float(raw.get("ots_timeout_seconds", 10.0)),
         max_footprint_bytes=int(raw.get("max_footprint_bytes", 2 * 1024 * 1024 * 1024)),
         log_retention_days=int(raw.get("log_retention_days", 30)),
         log_max_bytes=int(raw.get("log_max_bytes", 50 * 1024 * 1024)),
         resource_caps=dict(raw.get("resource_caps", {})),
-        schema_version=str(raw.get("schema_version", "sh2-production-scheduler-v1")),
+        schema_version=str(raw.get("schema_version", "sh2-production-scheduler-v2")),
         production_mode_forbidden=production_mode_forbidden,
         production_chain_locked=production_chain_locked,
         deployment_target=str(raw.get("deployment_target", "cloudrun-job")),
@@ -323,7 +379,7 @@ def _effective_runtime_config(
     eff_yahoo = (
         dict(yahoo_symbol_map)
         if yahoo_symbol_map is not None
-        else dict(cfg.yahoo_symbol_map or DEFAULT_YAHOO_SYMBOL_MAP)
+        else (dict(cfg.yahoo_symbol_map) if cfg.yahoo_symbol_map is not None else None)
     )
     raw: dict[str, object] = {
         "schema_version": cfg.schema_version,
@@ -338,8 +394,8 @@ def _effective_runtime_config(
         "decision_cutoff_et": cfg.decision_cutoff_et,
         "decision_cutoff_half_day_et": cfg.decision_cutoff_half_day_et,
         "commitment_deadline_et": cfg.commitment_deadline_et,
-        "treasury_endpoint": eff_treasury,
-        "yahoo_symbol_map": eff_yahoo,
+        "fred_endpoint": cfg.fred_endpoint,
+        "tiingo_api_key_env": cfg.tiingo_api_key_env,
         "ots_calendars": list(cfg.ots_calendars),
         "ots_timeout_seconds": cfg.ots_timeout_seconds,
         "max_footprint_bytes": cfg.max_footprint_bytes,
@@ -347,6 +403,10 @@ def _effective_runtime_config(
         "log_max_bytes": cfg.log_max_bytes,
         "resource_caps": dict(cfg.resource_caps or {}),
     }
+    if eff_treasury is not None:
+        raw["treasury_endpoint"] = eff_treasury
+    if eff_yahoo is not None:
+        raw["yahoo_symbol_map"] = eff_yahoo
     for opt_key in (
         "production_chain_locked",
         "deployment_target",
@@ -2088,6 +2148,7 @@ def run_production_cycle(
     cfg = config if config is not None else load_production_scheduler_config(config_path)
     if cfg.mode != "production":
         raise DrillOnlyViolationError("run_production_cycle requires mode='production'")
+    _require_production_v2_identity(cfg.schema_version, cfg.chain_id)
     if cfg.production_mode_forbidden is not False:
         raise DrillOnlyViolationError(
             "run_production_cycle requires production_mode_forbidden=false"
@@ -2206,6 +2267,9 @@ def _execute_cycle_with_config(
     _post_report_json_hook: Callable[[], None] | None,
 ) -> dict:
 
+    if cfg.mode == "production":
+        _require_production_v2_identity(cfg.schema_version, cfg.chain_id)
+    live_series = _select_live_series_for_config(cfg)
     root = Path(data_dir)
     ledger_dir = root / "ledger"
     archive_dir = root / "archive"
@@ -2304,6 +2368,13 @@ def _extract_prior_session_closes(
     if prev_trading_date is None:
         return {}
 
+    # XNDX/SEMI are QQQ/SOXX adjusted-close proxies.  Their prior and current adjClose must
+    # come from the same Tiingo response: Tiingo re-adjusts the whole series on ex-dividend
+    # days, so a previously committed adjClose can sit on a different basis.  Never seed or
+    # fall back to the committed bundle for these two series; a missing prior row means the
+    # return cannot be computed and must fail closed.
+    current_response_basis_insts = frozenset(("XNDX", "SEMI"))
+
     closes: dict[str, str] = {}
     if isinstance(bundle_obj, dict):
         sessions = bundle_obj.get("sessions")
@@ -2320,7 +2391,7 @@ def _extract_prior_session_closes(
                 for rec in prior_sess["market_records"]:
                     if (
                         isinstance(rec, dict)
-                        and rec.get("instrument") in ("TQQQ", "SOXL", "QQQ", "XNDX", "SEMI")
+                        and rec.get("instrument") in ("TQQQ", "SOXL", "QQQ")
                         and rec.get("normalized_value") is not None
                     ):
                         closes[str(rec["instrument"])] = str(rec["normalized_value"])
@@ -2328,8 +2399,15 @@ def _extract_prior_session_closes(
     cal_prior = resolve_session(venue, prev_trading_date, spec=loaded_spec)
     for rec in mkt_recs:
         inst = str(rec.get("instrument", ""))
-        if inst not in ("TQQQ", "SOXL", "QQQ", "XNDX", "SEMI") or inst in closes:
+        if inst not in ("TQQQ", "SOXL", "QQQ", "XNDX", "SEMI"):
             continue
+        require_current_response = inst in current_response_basis_insts
+        # A committed prior close may only be reused for close-basis series.  For the
+        # adjusted-close proxy series the response is the sole source, and a prior row absent
+        # from that response leaves the series without a return (fail closed downstream).
+        if inst in closes and not require_current_response:
+            continue
+        closes.pop(inst, None)
         ref = rec.get("raw_bytes_ref") or ""
         digest = rec.get("raw_bytes_sha256") or ""
         if not ref or not digest:
@@ -2345,6 +2423,7 @@ def _extract_prior_session_closes(
                 session_date,
                 calendar_session=cal_prior,
                 target_prior_date=prev_trading_date,
+                price_field="adjClose" if inst in ("XNDX", "SEMI") else "close",
             )
         else:
             val = extract_prior_close_from_yahoo_bytes(
@@ -3287,6 +3366,7 @@ def _run_daily_drill_cycle_locked(
     _post_record_commit_hook: Callable[[], None] | None,
     _post_report_json_hook: Callable[[], None] | None,
 ) -> dict:
+    live_series = _select_live_series_for_config(cfg)
     session_close_utc = deadlines["session_close_utc"]
     decision_cutoff_utc = deadlines["decision_cutoff_utc"]
     deadline_utc = deadlines["commitment_deadline_utc"]
@@ -3805,7 +3885,7 @@ def _run_daily_drill_cycle_locked(
     eff_yahoo_map = (
         dict(yahoo_symbol_map)
         if yahoo_symbol_map is not None
-        else dict(cfg.yahoo_symbol_map or DEFAULT_YAHOO_SYMBOL_MAP)
+        else (dict(cfg.yahoo_symbol_map) if cfg.yahoo_symbol_map is not None else None)
     )
 
     # Step 1 & 2: Fetch canonical 7-series (with per-provider timestamps) inside [session_close_utc, decision_cutoff_utc]
@@ -3822,7 +3902,7 @@ def _run_daily_drill_cycle_locked(
             archive_dir=archive_dir,
             calendar_spec=spec,
             revision_seq=revision_seq,
-            series=LIVE_SERIES,
+            series=live_series,
             session_close_utc=session_close_utc,
             decision_cutoff_utc=decision_cutoff_utc,
             auto_advance_revision=True,
@@ -3840,6 +3920,9 @@ def _run_daily_drill_cycle_locked(
             revision_seq=revision_seq,
             treasury_endpoint=eff_treasury,
             yahoo_symbol_map=eff_yahoo_map,
+            fred_endpoint=cfg.fred_endpoint,
+            tiingo_api_key_env=cfg.tiingo_api_key_env,
+            series=live_series,
             session_close_utc=session_close_utc,
             decision_cutoff_utc=decision_cutoff_utc,
             observation_class="decision_time_market" if cfg.mode == "production" else "synthetic",
@@ -4863,27 +4946,40 @@ def run_dry_run_harness(repo_root: str | Path | None = None) -> dict[str, object
             return 200, ots_full[len(OTS_HEADER_MAGIC) + 2 + 32 :]
         return 404, b""
 
+    mock_state = {"session_date": "2025-11-21"}
+
     def _mock_market_transport(url: str, headers: Mapping[str, str]) -> tuple[int, bytes]:
         # Deterministic synthetic multi-day payloads covering 2025-11-21 & 2025-11-25
+        if "api.tiingo.com" in url:
+            m = re.search(r"[?&]endDate=([0-9]{4}-[0-9]{2}-[0-9]{2})", url)
+            if m:
+                mock_state["session_date"] = m.group(1)
         if "/daily/TQQQ/prices" in url:
             return 200, json.dumps(
                 [
-                    {"date": "2025-11-21T00:00:00.000Z", "close": 47.48, "divCash": 0.0, "splitFactor": 1.0},
-                    {"date": "2025-11-25T00:00:00.000Z", "close": 48.10, "divCash": 0.0, "splitFactor": 1.0},
+                    {"date": "2025-11-21T00:00:00.000Z", "close": 47.48, "adjClose": 47.48, "divCash": 0.0, "splitFactor": 1.0},
+                    {"date": "2025-11-25T00:00:00.000Z", "close": 48.10, "adjClose": 48.10, "divCash": 0.0, "splitFactor": 1.0},
                 ]
             ).encode("utf-8")
         if "/daily/SOXL/prices" in url:
             return 200, json.dumps(
                 [
-                    {"date": "2025-11-21T00:00:00.000Z", "close": 31.73, "divCash": 0.0, "splitFactor": 1.0},
-                    {"date": "2025-11-25T00:00:00.000Z", "close": 32.25, "divCash": 0.0, "splitFactor": 1.0},
+                    {"date": "2025-11-21T00:00:00.000Z", "close": 31.73, "adjClose": 31.73, "divCash": 0.0, "splitFactor": 1.0},
+                    {"date": "2025-11-25T00:00:00.000Z", "close": 32.25, "adjClose": 32.25, "divCash": 0.0, "splitFactor": 1.0},
                 ]
             ).encode("utf-8")
         if "/daily/QQQ/prices" in url:
             return 200, json.dumps(
                 [
-                    {"date": "2025-11-21T00:00:00.000Z", "close": 510.12, "divCash": 0.0, "splitFactor": 1.0},
-                    {"date": "2025-11-25T00:00:00.000Z", "close": 512.80, "divCash": 0.0, "splitFactor": 1.0},
+                    {"date": "2025-11-21T00:00:00.000Z", "close": 510.12, "adjClose": 510.12, "divCash": 0.0, "splitFactor": 1.0},
+                    {"date": "2025-11-25T00:00:00.000Z", "close": 512.80, "adjClose": 512.80, "divCash": 0.0, "splitFactor": 1.0},
+                ]
+            ).encode("utf-8")
+        if "/daily/SOXX/prices" in url:
+            return 200, json.dumps(
+                [
+                    {"date": "2025-11-21T00:00:00.000Z", "close": 281.75, "adjClose": 281.75, "divCash": 0.0, "splitFactor": 1.0},
+                    {"date": "2025-11-25T00:00:00.000Z", "close": 284.25, "adjClose": 284.25, "divCash": 0.0, "splitFactor": 1.0},
                 ]
             ).encode("utf-8")
         if "%5EXNDX" in url:
@@ -4922,6 +5018,19 @@ def run_dry_run_harness(repo_root: str | Path | None = None) -> dict[str, object
                         {"effectiveDate": "2025-11-24", "type": "SOFR", "percentRate": 3.90, "revisionIndicator": ""},
                     ]
                 }
+            ).encode("utf-8")
+        if "fred.stlouisfed.org" in url:
+            expected = expected_prior_sofr_business_day(mock_state["session_date"])
+            dates = [expected]
+            cursor = date.fromisoformat(expected)
+            for _ in range(2):
+                cursor = date.fromisoformat(expected_prior_sofr_business_day(cursor.isoformat()))
+                dates.append(cursor.isoformat())
+            dates = sorted(set(dates))
+            return 200, (
+                "observation_date,DGS3MO\n"
+                + "\n".join(f"{d},3.90" for d in dates)
+                + "\n"
             ).encode("utf-8")
         if "treasury.example.test" in url:
             return 200, b"Date,3 Mo\n2025-11-20,3.90\n2025-11-24,3.89\n"

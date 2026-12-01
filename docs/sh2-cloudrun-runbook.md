@@ -12,9 +12,31 @@
 - **Credentials:** `TIINGO_API_KEY` is bound via GCP Secret Manager reference in [`deploy/cloudrun/job-spec.example.yaml`](../deploy/cloudrun/job-spec.example.yaml), never stored in container images or logs.
 - **Persistent State:** Persistent volume (`ledger/`, `archive/`, `replay/`, `reports/`, `state_snapshots/`) explicitly configured via `SHADOW_DATA_DIR` (`/var/lib/shadow/data`) and mounted in [`deploy/cloudrun/job-spec.example.yaml`](../deploy/cloudrun/job-spec.example.yaml) (`gcsfuse.run.googleapis.com` with `uid=10001,gid=10001`, or POSIX Cloud Filestore). Omitting `SHADOW_DATA_DIR` fails closed (`exit 3`) to prevent ephemeral container writes.
 
+### 1.1 Market-data sources (SH2S / `prod-sh2-v2`)
+
+The seven required CLK-01 inputs no longer depend on Yahoo Finance or the U.S. Treasury CSV host.
+They are sourced only from Tiingo, the NY Fed Markets API, and keyless FRED:
+
+| Instrument | Source | Series / field | Vintage & disclosure |
+| --- | --- | --- | --- |
+| `TQQQ` | Tiingo | `TQQQ` daily `close` | Market-close proxy, NAV unverified |
+| `SOXL` | Tiingo | `SOXL` daily `close` | Market-close proxy, NAV unverified |
+| `QQQ` | Tiingo | `QQQ` daily `close` | Market-close proxy, NAV unverified |
+| `XNDX` | Tiingo | `QQQ` daily `adjClose` | Nasdaq-100 total-return **proxy**; proxy label in completeness report |
+| `SEMI` | Tiingo | `SOXX` daily `adjClose` | NYSE (formerly ICE) Semiconductor Index total-return **proxy**; `XSOX`/`ICESEMIT` substitution disclosed for sessions on/after `2021-08-25` |
+| `SOFR` | NY Fed Markets API | SOFR | T-1 effective date enforced; lag disclosed |
+| `TBILL_3M` | FRED | `DGS3MO` | T-1 effective date enforced (same rule as SOFR); lag disclosed |
+
+`TIINGO_API_KEY` remains the only required secret and is read from the environment / Secret Manager.
+`config/*-scheduler.json` carries `fred_endpoint` (`id=DGS3MO`) and `tiingo_api_key_env`; it carries
+**no** `yahoo_symbol_map` or `treasury_endpoint` on the required path. The legacy Yahoo/Treasury
+adapters remain in code for historical acceptance tests only and are never selected by
+`LIVE_SERIES`.
+
 ## 2. Standing Safety Locks & OA-SH2-2 Gate
 
-The default [`config/production-scheduler.json`](../config/production-scheduler.json) enforces:
+The default [`config/production-scheduler.json`](../config/production-scheduler.json)
+(`schema_version="sh2-production-scheduler-v2"`, `chain_id="prod-sh2-v2"`) enforces:
 
 - `production_chain_locked: true` (`OA-SH2-2` locked)
 - `clk01_active: false`
@@ -28,3 +50,23 @@ While `production_chain_locked: true`, `python3 -m shadow.cloudrun_job --mode pr
 2. **Idempotent Retry (`already_committed_no_op`):** Re-invoking `python3 -m shadow.cloudrun_job` after completion on an already committed `(chain_id, session_date)` returns `status: "already_committed_no_op"` (`idempotent_noop: true`, `appended: false`, `exit 0`), verifies or deterministically recovers `state_snapshots/`, and retires any superseded `pending_rejected_state.json` left by an interrupted unlink.
 3. **Atomic State Checkpoints:** Every committed session stages `state_snapshots/seq_NNNNNN.state.json` and `latest.state.json` atomically inside `before_record_commit` (rolling back if commit fails). Rejected `O1`/`O2` evaluations persist `state_snapshots/pending_rejected_state.json` so breaker latches survive into the next session without fabricating ledger entries.
 4. **External Genesis, History, Monotonic Anchor & Pending-State Authentication (`seq=0`, `seq >= 1`, Retry, & Rejection Continuity):** In `mode="production"`, every run requires `SHADOW_TRUSTED_HEAD_ANCHOR_PATH` (`--trusted-head-anchor-path`) pointing outside `SHADOW_DATA_DIR` (e.g., on a separate dedicated GCS anchor mount `/var/run/shadow/anchor/trusted_head.json`) so committed ledger heads (`sequence`, `head_sha256`) and persisted rejection state digests (`pending_rejected_state_sha256`) atomically advance a monotonic external anchor (`c-sh-trusted-head-anchor-v1`) on each commit and post-evaluation rejection, rejecting state-bucket rollbacks even before secret rotation. Empty-bucket genesis (`seq=0`) additionally fails closed (`production_genesis_unauthenticated`, `exit 3`, `0` writes) unless `SHADOW_TRUSTED_HEAD_SHA256` explicitly carries `GENESIS_PREV_HASH` (`"0" * 64`). On every `seq >= 1` run AND same-session retry, `SHADOW_TRUSTED_HEAD_SHA256` MUST match the externally authorized current committed head `record_sha256` AND the external anchor (WITHOUT retaining the zero genesis marker; `SHADOW_BITCOIN_MERKLE_ROOTS_PATH` corroborates OTS receipts but never substitutes for an authorized head). Additionally, `SHADOW_TRUSTED_PENDING_STATE_SHA256` is mandatory on every advancing production run (`"0" * 64` `NO_PENDING_REJECTED_STATE_SHA256` when no unconsumed rejection exists, failing closed if a pending snapshot or post-head rejected completeness report exists; or the emitted `pending_rejected_state_sha256` after an `O1`/`O2`/deadline/OTS failure until a committed session retires it, failing closed with `exit 3` if unauthenticated, missing, deleted, rolled back, or tampered).
+
+### 4.1 Redeploy and genesis for `prod-sh2-v2` (new source chain)
+
+The SH2S input change is a **new spec/chain**. Never point the new image at `prod-sh2-v1` state.
+
+1. Deploy the new image with the pinned `schema_version="sh2-production-scheduler-v2"` /
+   `chain_id="prod-sh2-v2"` config. Provide `TIINGO_API_KEY` exactly as before; no Yahoo or
+   Treasury configuration is required.
+2. Start from **empty** `ledger/`, `archive/`, `replay/`, `reports/`, and `state_snapshots/`
+   prefixes (fresh data bucket or fresh prefix). Do not copy `prod-sh2-v1` records, anchors,
+   pending state, or replay bundles.
+3. Fresh genesis (`seq=0`) requires all of the following once:
+   - `SHADOW_TRUSTED_HEAD_ANCHOR_PATH` points to a new, empty/external anchor path.
+   - `SHADOW_TRUSTED_HEAD_SHA256="0000000000000000000000000000000000000000000000000000000000000000"` (`GENESIS_PREV_HASH`).
+   - `SHADOW_TRUSTED_PENDING_STATE_SHA256="0000000000000000000000000000000000000000000000000000000000000000"` (`NO_PENDING_REJECTED_STATE_SHA256`).
+4. After the first commit, replace the zero head marker with the committed `record_sha256` /
+   anchor head and keep authenticating the emitted pending-state digest as described above.
+5. Verify the first completeness report shows all seven required series `arrived` with the
+   `XNDX`/`SEMI` proxy labels, the `SEMI` substitution disclosure, and the `TBILL_3M` `T-1`
+   lag / `FRED:DGS3MO` source disclosure. Replay must return `bit_for_bit_match: true`.

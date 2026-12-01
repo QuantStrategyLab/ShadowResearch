@@ -15,7 +15,7 @@
 | `csa22-v2` `spec_digest` | `2ba8cd7684c361209df68bfa2e10004c1f9922a645c7ec55d421fda520561798` |
 | `production_code_version_sha` | `31eca529ef5b26f5918c8847bbb758966f7aa9e0fd4186973845c3ee9bc2f7e7` |
 | `production_policy_config_hash` | `4d37bc9713f45a4b85673b46dd0ed048f572092ac60619cc2901ce0b4dfad150` |
-| Production config | [`config/production-scheduler.json`](../config/production-scheduler.json) (`chain_id="prod-sh2-v1"`, `mode="production"`, `production_chain_locked=true`, `clk01_active=false`) |
+| Production config | [`config/production-scheduler.json`](../config/production-scheduler.json) (`chain_id="prod-sh2-v2"`, `schema_version="sh2-production-scheduler-v2"`, `mode="production"`, `production_chain_locked=true`, `clk01_active=false`) |
 | Deployment target (Item 18) | Secret-free GCP Cloud Run Jobs (`us-east1`); legacy Mac mini units marked deprecated |
 
 ## 2. Offline Acceptance Matrix (`SH2-A01`–`SH2-A14`)
