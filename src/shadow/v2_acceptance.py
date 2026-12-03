@@ -11,7 +11,9 @@ from datetime import date, timedelta
 from decimal import Decimal, ROUND_FLOOR
 import json
 import math
+import os
 import re
+import subprocess
 import sys
 from pathlib import Path
 import tempfile
@@ -333,6 +335,19 @@ def _clk_imports() -> list[str]:
     return sorted(set(found))
 
 
+def _runtime_clk01_orchestrators() -> list[str]:
+    src_dir = str(Path(__file__).resolve().parents[1])
+    env = dict(os.environ)
+    existing = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = f"{src_dir}{os.pathsep}{existing}" if existing else src_dir
+    probe = (
+        "import json, sys, shadow.v2_acceptance; "
+        f"print(json.dumps(sorted(m for m in {RUNTIME_FORBIDDEN_ORCHESTRATORS!r} if m in sys.modules)))"
+    )
+    raw = subprocess.check_output([sys.executable, "-c", probe], env=env, text=True)
+    return list(json.loads(raw.strip()))
+
+
 def _sanitize_error(text: str) -> str:
     return _ABS_PATH_RE.sub("<redacted-path>", text)
 
@@ -553,7 +568,7 @@ def run_v2_s3_acceptance(repo_root: str | Path | None = None) -> dict[str, Any]:
                 else:
                     raise AssertionError(f"{chain_id} unexpectedly accepted")
             violations = _clk_imports()
-            loaded_orchestrators = sorted(m for m in RUNTIME_FORBIDDEN_ORCHESTRATORS if m in sys.modules)
+            loaded_orchestrators = _runtime_clk01_orchestrators()
             if violations or loaded_orchestrators:
                 raise AssertionError(
                     f"forbidden imports: direct={violations}, runtime_orchestrators={loaded_orchestrators}"
