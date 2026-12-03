@@ -538,6 +538,73 @@ class AppendAndHysteresisTests(_FeederTestBase):
         self.assertTrue(replayed["bit_for_bit_match"])
         self.assertEqual(replayed["records"], 3)
 
+    def test_interrupted_head_tmp_recovers_on_next_append_while_stray_tmp_is_rejected(
+        self,
+    ) -> None:
+        real_replace = os.replace
+
+        def fail_head_replace(src: Any, dst: Any) -> None:
+            if Path(dst).name == "head.json":
+                raise OSError("simulated head replace failure")
+            real_replace(src, dst)
+
+        with mock.patch("shadow.v2_lane.os.replace", side_effect=fail_head_replace):
+            with self.assertRaises(OSError):
+                append_v2_lane_record(
+                    lane_dir=self.lane_dir,
+                    signal_date=FIRST_SIGNAL,
+                    spec=self.spec,
+                    payloads=self.payloads,
+                    calendar_spec=self.calendar,
+                    prior_regime_risk_on=True,
+                )
+        head_tmp = self.lane_dir / "head.json.tmp"
+        self.assertTrue(head_tmp.is_file())
+        self.assertFalse((self.lane_dir / "head.json").exists())
+        self.assertTrue((self.lane_dir / "records.jsonl").is_file())
+
+        with self.assertRaises(V2FeederError):
+            dry_run_v2_feeder(
+                signal_date=MID_MONTH_SIGNAL,
+                lane_dir=self.lane_dir,
+                spec=self.spec,
+                payloads=self.payloads,
+                calendar_spec=self.calendar,
+            )
+        with self.assertRaises(V2FeederError):
+            replay_v2_lane(self.lane_dir, spec=self.spec, calendar_spec=self.calendar)
+        self.assertTrue(head_tmp.is_file())
+
+        appended = append_v2_lane_record(
+            lane_dir=self.lane_dir,
+            signal_date=MID_MONTH_SIGNAL,
+            spec=self.spec,
+            payloads=self.payloads,
+            calendar_spec=self.calendar,
+        )
+        self.assertEqual(appended["head"]["count"], 2)
+        self.assertFalse(head_tmp.exists())
+        replayed = replay_v2_lane(
+            self.lane_dir, spec=self.spec, calendar_spec=self.calendar
+        )
+        self.assertTrue(replayed["bit_for_bit_match"])
+        self.assertEqual(replayed["records"], 2)
+
+        stray_lane = self.root / "stray-head-tmp-lane"
+        stray_lane.mkdir()
+        (stray_lane / "head.json.tmp").write_text("{}\n", encoding="utf-8")
+        before = _tree_snapshot(stray_lane)
+        with self.assertRaises(V2FeederError):
+            append_v2_lane_record(
+                lane_dir=stray_lane,
+                signal_date=FIRST_SIGNAL,
+                spec=self.spec,
+                payloads=self.payloads,
+                calendar_spec=self.calendar,
+                prior_regime_risk_on=True,
+            )
+        self.assertEqual(_tree_snapshot(stray_lane), before)
+
     def test_pre_record_interrupted_archive_recovers_on_next_append_while_read_paths_stay_strict(
         self,
     ) -> None:

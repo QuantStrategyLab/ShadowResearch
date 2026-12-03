@@ -110,6 +110,7 @@ _ALLOWED_LANE_ENTRIES = frozenset(
         "archive",
     }
 )
+_RECOVERABLE_HEAD_TMP = "head.json.tmp"
 
 
 class V2FeederError(ValueError):
@@ -166,7 +167,11 @@ def _paths_overlap(left: Path, right: Path) -> bool:
     return False
 
 
-def _assert_valid_v2_lane_directory(root: Path) -> None:
+def _assert_valid_v2_lane_directory(
+    root: Path,
+    *,
+    allow_transient_head_tmp: bool = False,
+) -> None:
     """Fail closed unless ``root`` is (or can become) an isolated V2 lane dir.
 
     A CLK-01 production directory (empty or populated) or any symlinked/foreign
@@ -231,8 +236,21 @@ def _assert_valid_v2_lane_directory(root: Path) -> None:
             raise V2FeederError(
                 f"lane_dir entries must not be symlinks: {entry.name!r}"
             )
+    allow_head_tmp = (
+        allow_transient_head_tmp
+        and (root / "records.jsonl").is_file()
+        and not (root / "records.jsonl").is_symlink()
+        and not _has_anchor_marker(root)
+    )
     unexpected = sorted(
-        entry.name for entry in entries if entry.name not in _ALLOWED_LANE_ENTRIES
+        entry.name
+        for entry in entries
+        if entry.name not in _ALLOWED_LANE_ENTRIES
+        and not (
+            allow_head_tmp
+            and entry.name == _RECOVERABLE_HEAD_TMP
+            and entry.is_file()
+        )
     )
     if unexpected:
         raise V2FeederError(
@@ -1781,6 +1799,10 @@ def _recover_interrupted_append_locked(lane: V2ShadowLane, resolved_chain: str) 
         expected_prev = str(reconciled_head["last_envelope_sha256"])
         expected_last_date = str(reconciled_head["last_signal_date"])
         expected_spec_digest = str(reconciled_head["spec_digest"])
+        head_tmp = lane_dir / _RECOVERABLE_HEAD_TMP
+        if head_tmp.exists() and not head_tmp.is_symlink() and head_tmp.is_file():
+            head_tmp.unlink()
+            _fsync_directory(lane_dir)
     else:
         if head is not None and (
             head.get("count") != 0
@@ -1849,7 +1871,7 @@ def append_v2_lane_record(
     """Archive the raw payloads and append one verified V2 shadow record."""
     lane_path = Path(lane_dir)
     resolved_chain = validate_chain_id(chain_id)
-    _assert_valid_v2_lane_directory(lane_path)
+    _assert_valid_v2_lane_directory(lane_path, allow_transient_head_tmp=True)
     resolved_spec = spec if spec is not None else _load_policy(policy_path)
     resolved_calendar = (
         dict(calendar_spec)
@@ -1889,7 +1911,7 @@ def append_v2_lane_record(
         # Hold the common writer lock continuously across interrupted-state
         # recovery, continuity verification, archive publication, and record
         # commitment so concurrent appends cannot race on pre-record archives.
-        _assert_valid_v2_lane_directory(lane_path)
+        _assert_valid_v2_lane_directory(lane_path, allow_transient_head_tmp=True)
         _recover_interrupted_append_locked(writer_lane, resolved_chain)
         if plan is None or (
             _lane_files_present(lane_path)
