@@ -15,6 +15,7 @@ import shutil
 import stat
 import sys
 import tempfile
+import threading
 import tomllib
 from typing import Any
 import unittest
@@ -213,7 +214,11 @@ class _FeederTestBase(unittest.TestCase):
 
     def assert_no_lane_writes(self) -> None:
         self.assertFalse(self.lane_dir.exists())
+        self.assert_no_ledger_or_archive_writes()
+
+    def assert_no_ledger_or_archive_writes(self) -> None:
         self.assertFalse((self.lane_dir / "records.jsonl").exists())
+        self.assertFalse((self.lane_dir / "head.json").exists())
         self.assertFalse((self.lane_dir / "archive").exists())
 
 
@@ -436,7 +441,7 @@ class AppendAndHysteresisTests(_FeederTestBase):
                     calendar_spec=self.calendar,
                     prior_regime_risk_on=True,
                 )
-        self.assert_no_lane_writes()
+        self.assert_no_ledger_or_archive_writes()
 
     def test_lane_append_failure_rolls_back_published_archive(self) -> None:
         with mock.patch.object(
@@ -453,7 +458,7 @@ class AppendAndHysteresisTests(_FeederTestBase):
                     calendar_spec=self.calendar,
                     prior_regime_risk_on=True,
                 )
-        self.assert_no_lane_writes()
+        self.assert_no_ledger_or_archive_writes()
 
     def test_interrupted_head_write_recovers_on_next_append_while_read_paths_stay_strict(self) -> None:
         with mock.patch.object(
@@ -630,6 +635,85 @@ class AppendAndHysteresisTests(_FeederTestBase):
                 calendar_spec=self.calendar,
             )
         self.assertTrue(t_final.is_dir())
+
+    def test_concurrent_append_holds_writer_lock_across_publish_and_append(self) -> None:
+        append_v2_lane_record(
+            lane_dir=self.lane_dir,
+            signal_date=FIRST_SIGNAL,
+            spec=self.spec,
+            payloads=self.payloads,
+            calendar_spec=self.calendar,
+            prior_regime_risk_on=True,
+        )
+        real_append = V2ShadowLane.append
+        publish_reached = threading.Event()
+        allow_commit = threading.Event()
+        errors: list[BaseException] = []
+        results: list[dict[str, Any]] = []
+
+        def paused_append(
+            lane_self: V2ShadowLane, envelope: Any, payload: Any
+        ) -> dict[str, Any]:
+            if envelope.get("signal_date") == MID_MONTH_SIGNAL:
+                publish_reached.set()
+                self.assertTrue(allow_commit.wait(timeout=5.0))
+            return real_append(lane_self, envelope, payload)
+
+        def writer_two() -> None:
+            try:
+                results.append(
+                    append_v2_lane_record(
+                        lane_dir=self.lane_dir,
+                        signal_date=SECOND_SIGNAL,
+                        spec=self.spec,
+                        payloads=self.payloads,
+                        calendar_spec=self.calendar,
+                    )
+                )
+            except BaseException as exc:  # pragma: no cover - surfaced below
+                errors.append(exc)
+
+        with mock.patch.object(
+            V2ShadowLane, "append", autospec=True, side_effect=paused_append
+        ):
+            thread_one_err: list[BaseException] = []
+
+            def writer_one() -> None:
+                try:
+                    results.append(
+                        append_v2_lane_record(
+                            lane_dir=self.lane_dir,
+                            signal_date=MID_MONTH_SIGNAL,
+                            spec=self.spec,
+                            payloads=self.payloads,
+                            calendar_spec=self.calendar,
+                        )
+                    )
+                except BaseException as exc:  # pragma: no cover - surfaced below
+                    thread_one_err.append(exc)
+
+            t1 = threading.Thread(target=writer_one)
+            t2 = threading.Thread(target=writer_two)
+            t1.start()
+            self.assertTrue(publish_reached.wait(timeout=5.0))
+            t2.start()
+            # Give writer 2 a moment to contend on the common writer lock; it must block
+            # instead of deleting writer 1's just-published archive.
+            t2.join(timeout=0.1)
+            self.assertTrue(t2.is_alive())
+            self.assertTrue((self.lane_dir / "archive" / MID_MONTH_SIGNAL).is_dir())
+            allow_commit.set()
+            t1.join(timeout=5.0)
+            t2.join(timeout=5.0)
+
+        self.assertEqual(thread_one_err, [])
+        self.assertEqual(errors, [])
+        self.assertEqual(sorted(item["head"]["count"] for item in results), [2, 3])
+        replayed = replay_v2_lane(
+            self.lane_dir, spec=self.spec, calendar_spec=self.calendar
+        )
+        self.assertTrue(replayed["bit_for_bit_match"])
+        self.assertEqual(replayed["records"], 3)
 
     def test_production_and_sh1_chain_ids_are_rejected(self) -> None:
         for chain_id in (
@@ -1375,7 +1459,9 @@ class DirectoryFsyncTests(_FeederTestBase):
                     prior_regime_risk_on=True,
                 )
         append_mock.assert_not_called()
-        self.assert_no_lane_writes()
+        self.assertFalse((self.lane_dir / "records.jsonl").exists())
+        self.assertFalse((self.lane_dir / "head.json").exists())
+        self.assertFalse((self.lane_dir / "archive").exists())
 
     def test_post_rename_archive_fsync_failure_rolls_back_archive_so_retry_succeeds(self) -> None:
         real_fsync = os.fsync
@@ -1438,7 +1524,13 @@ class DirectoryFsyncTests(_FeederTestBase):
                     prior_regime_risk_on=True,
                 )
         self.assertTrue(self.lane_dir.is_dir())
-        self.assertEqual(list(self.lane_dir.iterdir()), [])
+        self.assertFalse((self.lane_dir / "records.jsonl").exists())
+        self.assertFalse((self.lane_dir / "head.json").exists())
+        self.assertFalse((self.lane_dir / "archive").exists())
+        self.assertLessEqual(
+            {entry.name for entry in self.lane_dir.iterdir()},
+            {"lock"},
+        )
 
 
 class ReadOnlyVerificationTests(_FeederTestBase):

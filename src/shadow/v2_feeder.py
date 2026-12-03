@@ -1763,84 +1763,70 @@ def _has_recoverable_interrupt_state(lane_dir: Path) -> bool:
     return False
 
 
-def _recover_interrupted_append(lane_dir: Path, chain_id: str) -> None:
-    """Repair interrupted unanchored head writes and pre-record archives on append.
-
-    If a previous ``append`` crashed after publishing ``archive/<signal_date>``
-    (or leaving a ``.staging-*`` directory) before durably committing to
-    ``records.jsonl``, or after writing ``records.jsonl`` before updating
-    ``head.json``, reconcile under the writer lock before ``build_v2_feeder_plan``
-    runs its strict preflight. ``dry-run`` and ``replay`` remain strictly
-    read-only.
-    """
-    resolved_chain = validate_chain_id(chain_id)
-    if not _has_recoverable_interrupt_state(lane_dir):
+def _recover_interrupted_append_locked(lane: V2ShadowLane, resolved_chain: str) -> None:
+    """Repair interrupted unanchored head writes and pre-record archives under lock."""
+    lane_dir = lane.root
+    if _has_anchor_marker(lane_dir) or not _has_recoverable_interrupt_state(lane_dir):
         return
-    initial_head = _read_recovery_head(lane_dir, resolved_chain)
-    effective_chain = str(initial_head["chain_id"]) if initial_head is not None else resolved_chain
-    lane = V2ShadowLane(lane_dir, chain_id=effective_chain)
-    with lane._locked():
-        if _has_anchor_marker(lane_dir):
-            return
-        records_path = lane_dir / "records.jsonl"
-        if records_path.is_symlink() or (records_path.exists() and not records_path.is_file()):
-            raise V2FeederError("lane records path is not a file")
-        head = _read_recovery_head(lane_dir, resolved_chain)
-        if records_path.exists():
-            try:
-                records, reconciled_head = lane._reconcile_locked(repair=True)
-            except V2LaneError as exc:
-                raise V2FeederError(f"lane_chain_invalid: {exc}") from exc
-            recorded_dates = {str(item["envelope"]["signal_date"]) for item in records}
-            expected_prev = str(reconciled_head["last_envelope_sha256"])
-            expected_last_date = str(reconciled_head["last_signal_date"])
-            expected_spec_digest = str(reconciled_head["spec_digest"])
-        else:
-            if head is not None and (
-                head.get("count") != 0
-                or head.get("last_envelope_sha256") != GENESIS_PREV_RECORD_SHA256
-            ):
-                return
-            recorded_dates = set()
-            expected_prev = GENESIS_PREV_RECORD_SHA256
-            expected_last_date = ""
-            expected_spec_digest = ""
-
-        archive_root = lane_dir / "archive"
-        if archive_root.is_symlink() or not archive_root.is_dir():
-            return
+    records_path = lane_dir / "records.jsonl"
+    if records_path.is_symlink() or (records_path.exists() and not records_path.is_file()):
+        raise V2FeederError("lane records path is not a file")
+    head = _read_recovery_head(lane_dir, resolved_chain)
+    if records_path.exists():
         try:
-            if archive_root.resolve().parent != lane_dir.resolve():
-                return
-            entries = list(archive_root.iterdir())
-        except OSError:
-            return
-        cleaned = False
-        remaining: list[Path] = []
-        for entry in entries:
-            if entry.name.startswith(".staging-") and not entry.is_symlink() and entry.is_dir():
-                shutil.rmtree(entry)
-                cleaned = True
-            elif entry.name not in recorded_dates:
-                remaining.append(entry)
-        if len(remaining) == 1 and _is_verified_pre_record_archive(
-            remaining[0],
-            chain_id=effective_chain,
-            prev_record_sha256=expected_prev,
-            last_signal_date=expected_last_date,
-            expected_spec_digest=expected_spec_digest,
+            records, reconciled_head = lane._reconcile_locked(repair=True)
+        except V2LaneError as exc:
+            raise V2FeederError(f"lane_chain_invalid: {exc}") from exc
+        recorded_dates = {str(item["envelope"]["signal_date"]) for item in records}
+        expected_prev = str(reconciled_head["last_envelope_sha256"])
+        expected_last_date = str(reconciled_head["last_signal_date"])
+        expected_spec_digest = str(reconciled_head["spec_digest"])
+    else:
+        if head is not None and (
+            head.get("count") != 0
+            or head.get("last_envelope_sha256") != GENESIS_PREV_RECORD_SHA256
         ):
-            shutil.rmtree(remaining[0])
+            return
+        recorded_dates = set()
+        expected_prev = GENESIS_PREV_RECORD_SHA256
+        expected_last_date = ""
+        expected_spec_digest = ""
+
+    archive_root = lane_dir / "archive"
+    if archive_root.is_symlink() or not archive_root.is_dir():
+        return
+    try:
+        if archive_root.resolve().parent != lane_dir.resolve():
+            return
+        entries = list(archive_root.iterdir())
+    except OSError:
+        return
+    cleaned = False
+    remaining: list[Path] = []
+    for entry in entries:
+        if entry.name.startswith(".staging-") and not entry.is_symlink() and entry.is_dir():
+            shutil.rmtree(entry)
             cleaned = True
-        if cleaned:
-            _fsync_directory(archive_root)
-            try:
-                has_remaining = any(archive_root.iterdir())
-            except OSError:
-                has_remaining = True
-            if not recorded_dates and not has_remaining:
-                _prune_empty_directory(archive_root)
-                _fsync_directory(lane_dir)
+        elif entry.name not in recorded_dates:
+            remaining.append(entry)
+    if len(remaining) == 1 and _is_verified_pre_record_archive(
+        remaining[0],
+        chain_id=lane.chain_id,
+        prev_record_sha256=expected_prev,
+        last_signal_date=expected_last_date,
+        expected_spec_digest=expected_spec_digest,
+    ):
+        shutil.rmtree(remaining[0])
+        cleaned = True
+    if cleaned:
+        _fsync_directory(archive_root)
+        try:
+            has_remaining = any(archive_root.iterdir())
+        except OSError:
+            has_remaining = True
+        if not recorded_dates and not has_remaining:
+            _prune_empty_directory(archive_root)
+            _fsync_directory(lane_dir)
 
 
 def append_v2_lane_record(
@@ -1862,56 +1848,99 @@ def append_v2_lane_record(
 ) -> dict[str, Any]:
     """Archive the raw payloads and append one verified V2 shadow record."""
     lane_path = Path(lane_dir)
+    resolved_chain = validate_chain_id(chain_id)
     _assert_valid_v2_lane_directory(lane_path)
-    _recover_interrupted_append(lane_path, chain_id)
-    plan = build_v2_feeder_plan(
-        signal_date=signal_date,
-        lane_dir=lane_dir,
-        chain_id=chain_id,
-        policy_path=policy_path,
-        spec=spec,
-        payloads=payloads,
-        fixtures_dir=fixtures_dir,
-        adapter=adapter,
-        lookback_days=lookback_days,
-        calendar_spec=calendar_spec,
-        calendar_spec_dir=calendar_spec_dir,
-        prior_regime_risk_on=prior_regime_risk_on,
-        recorded_at_utc=recorded_at_utc,
-        code_digest=code_digest,
+    resolved_spec = spec if spec is not None else _load_policy(policy_path)
+    resolved_calendar = (
+        dict(calendar_spec)
+        if calendar_spec is not None
+        else load_calendar_spec(calendar_spec_dir)
     )
-    lane_path = Path(lane_dir)
-    lane_existed = lane_path.exists()
-    archive_root = lane_path / "archive"
-    archive_existed = archive_root.exists()
-    lane = plan.state.lane or V2ShadowLane(lane_path, chain_id=plan.chain_id)
-    staging, final_dir = _stage_archive(lane_path, plan)
-    try:
-        # Publish the immutable archive first. A failure here leaves the lane
-        # untouched; the reverse order could commit a record whose archive was
-        # never published and make replay permanently fail.
-        _publish_archive(staging, final_dir)
-    except BaseException:
-        shutil.rmtree(staging, ignore_errors=True)
-        if not archive_existed:
-            _prune_empty_directory(archive_root)
-        if not lane_existed:
-            _prune_empty_directory(lane_path)
-        raise
-    try:
-        head = lane.append(plan.envelope.as_dict(), plan.candidate.as_dict())
-    except BaseException:
-        # If no durable record carries this signal date, roll the archive back
-        # so a retry starts from a clean state. If the record write did become
-        # durable, keep the archive: record and archive must stay paired.
-        if not _lane_signal_marker_present(lane_path, plan.inputs.signal_date):
-            shutil.rmtree(final_dir, ignore_errors=True)
+    lane_has_state = (
+        _lane_files_present(lane_path)
+        or _has_recoverable_interrupt_state(lane_path)
+    )
+    if not lane_has_state:
+        # Validate genesis inputs and reject unrecoverable directories strictly
+        # read-only before creating lane_dir or its writer lock file.
+        plan: V2FeederPlan | None = build_v2_feeder_plan(
+            signal_date=signal_date,
+            lane_dir=lane_dir,
+            chain_id=resolved_chain,
+            spec=resolved_spec,
+            payloads=payloads,
+            fixtures_dir=fixtures_dir,
+            adapter=adapter,
+            lookback_days=lookback_days,
+            calendar_spec=resolved_calendar,
+            prior_regime_risk_on=prior_regime_risk_on,
+            recorded_at_utc=recorded_at_utc,
+            code_digest=code_digest,
+        )
+        cached_payloads: Mapping[str, bytes] | None = plan.inputs.payloads
+    else:
+        plan = None
+        cached_payloads = payloads
+
+    initial_head = _read_recovery_head(lane_path, resolved_chain)
+    lock_chain = str(initial_head["chain_id"]) if initial_head is not None else resolved_chain
+    writer_lane = V2ShadowLane(lane_path, chain_id=lock_chain)
+    with writer_lane._locked():
+        # Hold the common writer lock continuously across interrupted-state
+        # recovery, continuity verification, archive publication, and record
+        # commitment so concurrent appends cannot race on pre-record archives.
+        _assert_valid_v2_lane_directory(lane_path)
+        _recover_interrupted_append_locked(writer_lane, resolved_chain)
+        if plan is None or (
+            _lane_files_present(lane_path)
+            or _has_recoverable_interrupt_state(lane_path)
+            or _has_anchor_marker(lane_path)
+        ):
+            plan = build_v2_feeder_plan(
+                signal_date=signal_date,
+                lane_dir=lane_dir,
+                chain_id=resolved_chain,
+                spec=resolved_spec,
+                payloads=cached_payloads,
+                fixtures_dir=fixtures_dir,
+                adapter=adapter,
+                lookback_days=lookback_days,
+                calendar_spec=resolved_calendar,
+                prior_regime_risk_on=prior_regime_risk_on,
+                recorded_at_utc=recorded_at_utc,
+                code_digest=code_digest,
+            )
+        lane_existed = lane_path.exists()
+        archive_root = lane_path / "archive"
+        archive_existed = archive_root.exists()
+        lane = plan.state.lane or writer_lane
+        staging, final_dir = _stage_archive(lane_path, plan)
+        try:
+            # Publish the immutable archive first. A failure here leaves the lane
+            # untouched; the reverse order could commit a record whose archive was
+            # never published and make replay permanently fail.
+            _publish_archive(staging, final_dir)
+        except BaseException:
+            shutil.rmtree(staging, ignore_errors=True)
             if not archive_existed:
                 _prune_empty_directory(archive_root)
             if not lane_existed:
                 _prune_empty_directory(lane_path)
-        raise
-    return _result_summary(mode="append", status="appended", plan=plan, head=head)
+            raise
+        try:
+            head = lane.append(plan.envelope.as_dict(), plan.candidate.as_dict())
+        except BaseException:
+            # If no durable record carries this signal date, roll the archive back
+            # so a retry starts from a clean state. If the record write did become
+            # durable, keep the archive: record and archive must stay paired.
+            if not _lane_signal_marker_present(lane_path, plan.inputs.signal_date):
+                shutil.rmtree(final_dir, ignore_errors=True)
+                if not archive_existed:
+                    _prune_empty_directory(archive_root)
+                if not lane_existed:
+                    _prune_empty_directory(lane_path)
+            raise
+        return _result_summary(mode="append", status="appended", plan=plan, head=head)
 
 
 # ---------------------------------------------------------------------------
