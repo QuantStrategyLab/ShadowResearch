@@ -59,7 +59,9 @@ python3 -m shadow.v2_feeder replay --lane-dir <lane-dir>
   dates against committed records, and a fresh `build_v2_shadow_candidate(...)`
   build. Success reports `bit_for_bit_match: true`.
 - `dry-run`, `replay`, and pre-append inspection open lane files read-only and
-  never create a missing `lock`; only `append` takes the writer lock.
+  never create a missing `lock`; only `append` takes the writer lock (and
+  reconciles interrupted unanchored `head.json` writes or interrupted
+  pre-record archive state before strict preflight).
 
 Live reads use `TiingoDailyAdapter` with a bounded `--lookback-days` (default
 550, minimum 450). HTTP errors, HTTP 429, credentials that are absent, and
@@ -80,25 +82,28 @@ Fixture layout is either `<fixtures-dir>/<SYMBOL>.json` or
   finite, and strictly positive.
 - `monthly_total_returns` covers every required symbol over the last
   `max(momentum_lookbacks) + 1` (13) completed month-end XNYS sessions, giving
-  at least 12 monthly returns. Missing month-ends, non-finite or non-positive
-  closes, and invalid `divCash` / `splitFactor` values fail closed.
+  12 monthly total returns per symbol. Missing month-ends, non-finite or
+  non-positive closes, and invalid `divCash` / `splitFactor` values fail closed.
 - A mid-month signal date evaluates the latest completed month-end
   (`2026-06-15` uses `2026-05-29`), while `spy_daily_closes` still runs through
   the signal date. A signal date that is itself the month-end session includes
   that month.
 
 The required universe is derived from the loaded spec: the momentum pool, the
-cash proxy, bucket B, the spec's core equity symbols, `QLD` and `QQQ`, and
-`SPY`, deduplicated and sorted.
+cash proxy, bucket B, the spec's core equity symbols, and `SPY`, deduplicated
+and sorted.
 
 ## Chain continuity and isolation
 
 - The default chain id is `shadow-v2-drill`.
 - A `--lane-dir` must be an isolated V2 lane directory. Any path component
-  named `prod-sh2-v2`, or any existing entry outside `records.jsonl`,
-  `head.json`, `lock`, `anchor.json`, `records.jsonl.ots`, and `archive`, is
-  rejected before the first read or write. A CLK-01 production directory is
-  therefore never treated as a new chain.
+  starting with `prod-` (including `prod-sh2-v2`), `/var/lib/shadow`,
+  `SHADOW_DATA_DIR`, `SHADOW_TRUSTED_HEAD_ANCHOR_PATH`, any ancestor CLK-01
+  directory (`.chain.lock` or `ledger/` + `state_snapshots/`), symlinks, or
+  any existing entry outside `records.jsonl`, `head.json`, `lock`,
+  `anchor.json`, `records.jsonl.ots`, and `archive` is rejected before the first
+  read or write. A CLK-01 production directory is therefore never treated as a
+  new chain.
 - `prod-*` chain ids and `drill-sh1-v1` are rejected. The feeder does not
   directly import `cloudrun_job`, `scheduler`, `sizing`, or `ledger`, and never
   reads or writes the `prod-sh2-v2` chain. It reuses only the permitted

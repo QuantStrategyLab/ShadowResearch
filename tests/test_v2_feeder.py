@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import importlib.metadata
 import io
 import json
 import os
@@ -15,6 +16,7 @@ import stat
 import sys
 import tempfile
 import tomllib
+from typing import Any
 import unittest
 from unittest import mock
 
@@ -33,8 +35,12 @@ from shadow.feeder_live import SourceThrottledError, TiingoDailyAdapter
 from shadow.v2_feeder import (
     DEFAULT_CHAIN_ID,
     V2FeederError,
+    _publish_archive,
+    _stage_archive,
     append_v2_lane_record,
     build_v2_feeder_inputs,
+    build_v2_feeder_plan,
+    compose_calendar_specs,
     derive_required_symbols,
     dry_run_v2_feeder,
     load_calendar_spec,
@@ -57,11 +63,12 @@ MID_MONTH_SIGNAL = "2026-06-15"
 HOLIDAY_SIGNAL = "2026-07-03"
 WEEKEND_SIGNAL = "2026-06-13"
 
-_SESSION_CACHE: dict[tuple[str, str], list[str]] = {}
+_SESSION_CACHE: dict[tuple[str, str, str], list[str]] = {}
 
 
 def _sessions_between(start: str, end: str, calendar: dict) -> list[str]:
-    key = (start, end)
+    calendar_key = str(calendar.get("spec_digest") or json.dumps(calendar, sort_keys=True))
+    key = (start, end, calendar_key)
     cached = _SESSION_CACHE.get(key)
     if cached is not None:
         return cached
@@ -214,6 +221,13 @@ class PackagingPinTests(unittest.TestCase):
     def test_quant_platform_kit_imports_from_the_formal_dependency(self) -> None:
         module_path = Path(quant_platform_kit.__file__).resolve()
         self.assertTrue(module_path.is_file())
+        self.assertFalse(module_path.is_relative_to(REPO_ROOT / "src"))
+        direct_url_raw = importlib.metadata.distribution("quant-platform-kit").read_text(
+            "direct_url.json"
+        )
+        self.assertIsNotNone(direct_url_raw)
+        direct_url = json.loads(direct_url_raw)
+        self.assertEqual(direct_url.get("vcs_info", {}).get("commit_id"), PINNED_SHA)
         self.assertTrue(callable(qpk_v2_policy.load_v2_policy))
         self.assertTrue(callable(qpk_v2_policy.build_v2_shadow_candidate))
         self.assertTrue(callable(qpk_v2_policy.verify_v2_shadow_candidate))
@@ -519,8 +533,115 @@ class AppendAndHysteresisTests(_FeederTestBase):
         self.assertTrue(replayed["bit_for_bit_match"])
         self.assertEqual(replayed["records"], 3)
 
+    def test_pre_record_interrupted_archive_recovers_on_next_append_while_read_paths_stay_strict(
+        self,
+    ) -> None:
+        genesis_plan = build_v2_feeder_plan(
+            signal_date=FIRST_SIGNAL,
+            lane_dir=self.lane_dir,
+            spec=self.spec,
+            payloads=self.payloads,
+            calendar_spec=self.calendar,
+            prior_regime_risk_on=True,
+        )
+        staging, final_dir = _stage_archive(self.lane_dir, genesis_plan)
+        _publish_archive(staging, final_dir)
+        stale_stage = self.lane_dir / "archive" / ".staging-crashed"
+        stale_stage.mkdir()
+        self.assertTrue(final_dir.is_dir())
+        self.assertFalse((self.lane_dir / "records.jsonl").exists())
+
+        with self.assertRaises(V2FeederError):
+            dry_run_v2_feeder(
+                signal_date=FIRST_SIGNAL,
+                lane_dir=self.lane_dir,
+                spec=self.spec,
+                payloads=self.payloads,
+                calendar_spec=self.calendar,
+                prior_regime_risk_on=True,
+            )
+        self.assertTrue(final_dir.is_dir())
+        self.assertTrue(stale_stage.is_dir())
+
+        first = append_v2_lane_record(
+            lane_dir=self.lane_dir,
+            signal_date=FIRST_SIGNAL,
+            spec=self.spec,
+            payloads=self.payloads,
+            calendar_spec=self.calendar,
+            prior_regime_risk_on=True,
+        )
+        self.assertEqual(first["head"]["count"], 1)
+        self.assertFalse(stale_stage.exists())
+
+        next_plan = build_v2_feeder_plan(
+            signal_date=MID_MONTH_SIGNAL,
+            lane_dir=self.lane_dir,
+            spec=self.spec,
+            payloads=self.payloads,
+            calendar_spec=self.calendar,
+        )
+        staging_two, final_two = _stage_archive(self.lane_dir, next_plan)
+        _publish_archive(staging_two, final_two)
+        with self.assertRaises(V2FeederError):
+            replay_v2_lane(self.lane_dir, spec=self.spec, calendar_spec=self.calendar)
+        with self.assertRaises(V2FeederError):
+            dry_run_v2_feeder(
+                signal_date=SECOND_SIGNAL,
+                lane_dir=self.lane_dir,
+                spec=self.spec,
+                payloads=self.payloads,
+                calendar_spec=self.calendar,
+            )
+        self.assertTrue(final_two.is_dir())
+
+        second = append_v2_lane_record(
+            lane_dir=self.lane_dir,
+            signal_date=SECOND_SIGNAL,
+            spec=self.spec,
+            payloads=self.payloads,
+            calendar_spec=self.calendar,
+        )
+        self.assertEqual(second["head"]["count"], 2)
+        self.assertFalse(final_two.exists())
+        replayed = replay_v2_lane(
+            self.lane_dir, spec=self.spec, calendar_spec=self.calendar
+        )
+        self.assertTrue(replayed["bit_for_bit_match"])
+        self.assertEqual(replayed["records"], 2)
+
+        tampered_plan = build_v2_feeder_plan(
+            signal_date="2026-07-10",
+            lane_dir=self.lane_dir,
+            spec=self.spec,
+            payloads=self.payloads,
+            calendar_spec=self.calendar,
+        )
+        t_staging, t_final = _stage_archive(self.lane_dir, tampered_plan)
+        _publish_archive(t_staging, t_final)
+        spy_archive = t_final / "SPY.json"
+        spy_archive.write_bytes(b"corrupted")
+        with self.assertRaises(V2FeederError):
+            append_v2_lane_record(
+                lane_dir=self.lane_dir,
+                signal_date="2026-07-10",
+                spec=self.spec,
+                payloads=self.payloads,
+                calendar_spec=self.calendar,
+            )
+        self.assertTrue(t_final.is_dir())
+
     def test_production_and_sh1_chain_ids_are_rejected(self) -> None:
-        for chain_id in ("prod-sh2-v2", "prod-anything", "drill-sh1-v1"):
+        for chain_id in (
+            "prod-sh2-v2",
+            "PROD-SH2-V2",
+            "prod-anything",
+            "drill-sh1-v1",
+            "../escape",
+            "a/b",
+            "has space",
+            ".hidden",
+        ):
             with self.subTest(chain_id=chain_id):
                 with self.assertRaises(V2FeederError):
                     append_v2_lane_record(
@@ -852,17 +973,19 @@ class LaneDirectoryIsolationTests(_FeederTestBase):
         self._assert_all_modes_fail_closed(self._unrelated_specs_bundle())
 
     def test_reserved_production_path_component_is_rejected_without_creation(self) -> None:
-        lane_dir = self.root / "prod-sh2-v2" / "new-lane"
-        with self.assertRaises(V2FeederError):
-            append_v2_lane_record(
-                lane_dir=lane_dir,
-                signal_date=FIRST_SIGNAL,
-                spec=self.spec,
-                payloads=self.payloads,
-                calendar_spec=self.calendar,
-                prior_regime_risk_on=True,
-            )
-        self.assertFalse(lane_dir.exists())
+        for component in ("prod-sh2-v2", "prod-other", "PROD-UPPER"):
+            lane_dir = self.root / component / "new-lane"
+            with self.subTest(component=component):
+                with self.assertRaises(V2FeederError):
+                    append_v2_lane_record(
+                        lane_dir=lane_dir,
+                        signal_date=FIRST_SIGNAL,
+                        spec=self.spec,
+                        payloads=self.payloads,
+                        calendar_spec=self.calendar,
+                        prior_regime_risk_on=True,
+                    )
+                self.assertFalse(lane_dir.exists())
 
     def test_relative_lane_dir_inside_clk01_or_prod_cwd_is_rejected(self) -> None:
         prod_dir = self.root / "prod-sh2-v2"
@@ -921,32 +1044,33 @@ class LaneDirectoryIsolationTests(_FeederTestBase):
         empty_mount.mkdir()
         anchor_file = self.root / "anchor-mount" / "trusted_head.json"
         anchor_file.parent.mkdir()
-        env_dir_value = (
-            str(self.root / "EMPTY-PROD-MOUNT")
-            if sys.platform == "darwin"
-            else str(empty_mount)
-        )
-        with mock.patch.dict(
-            os.environ,
-            {
-                "SHADOW_DATA_DIR": env_dir_value,
-                "SHADOW_TRUSTED_HEAD_ANCHOR_PATH": str(anchor_file),
-            },
-            clear=False,
-        ):
-            for target in (empty_mount, empty_mount / "nested", anchor_file.parent):
-                with self.subTest(target=target.name):
-                    with self.assertRaises(V2FeederError):
-                        append_v2_lane_record(
-                            lane_dir=target,
-                            signal_date=FIRST_SIGNAL,
-                            spec=self.spec,
-                            payloads=self.payloads,
-                            calendar_spec=self.calendar,
-                            prior_regime_risk_on=True,
-                        )
-                    self.assertEqual(list(empty_mount.iterdir()), [])
-                    self.assertEqual(list(anchor_file.parent.iterdir()), [])
+        env_values = [str(empty_mount)]
+        case_alias = self.root / "EMPTY-PROD-MOUNT"
+        if case_alias.exists() and os.path.samefile(empty_mount, case_alias):
+            env_values.append(str(case_alias))
+        for env_dir_value in env_values:
+            with self.subTest(env_dir_value=env_dir_value):
+                with mock.patch.dict(
+                    os.environ,
+                    {
+                        "SHADOW_DATA_DIR": env_dir_value,
+                        "SHADOW_TRUSTED_HEAD_ANCHOR_PATH": str(anchor_file),
+                    },
+                    clear=False,
+                ):
+                    for target in (empty_mount, empty_mount / "nested", anchor_file.parent):
+                        with self.subTest(target=target.name):
+                            with self.assertRaises(V2FeederError):
+                                append_v2_lane_record(
+                                    lane_dir=target,
+                                    signal_date=FIRST_SIGNAL,
+                                    spec=self.spec,
+                                    payloads=self.payloads,
+                                    calendar_spec=self.calendar,
+                                    prior_regime_risk_on=True,
+                                )
+                            self.assertEqual(list(empty_mount.iterdir()), [])
+                            self.assertEqual(list(anchor_file.parent.iterdir()), [])
 
     def test_symlinked_archive_or_lane_is_rejected_without_following(self) -> None:
         external = self.root / "external-target"
@@ -1572,6 +1696,108 @@ class LiveAdapterTests(_FeederTestBase):
             )
         self.assertIn("prior_regime_risk_on is required", str(caught.exception))
         self.assertEqual(adapter.calls, [])
+
+    def test_adapter_without_price_field_and_internal_type_error_fail_closed(self) -> None:
+        class _NoPriceFieldAdapter:
+            def __init__(self, payloads: dict[str, bytes]) -> None:
+                self.payloads = payloads
+                self.calls = 0
+
+            def fetch_bytes_for_session(
+                self, ticker: str, session_date: str, *, lookback_days: int = 0
+            ) -> bytes:
+                self.calls += 1
+                return self.payloads[ticker]
+
+        class _InternalTypeErrorAdapter:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def fetch_bytes_for_session(
+                self,
+                ticker: str,
+                session_date: str,
+                *,
+                lookback_days: int = 0,
+                price_field: str = "close",
+            ) -> bytes:
+                self.calls += 1
+                raise TypeError("internal price_field bug")
+
+        no_pf = _NoPriceFieldAdapter(self.payloads)
+        with self.assertRaises(V2FeederError) as caught:
+            load_payloads(
+                symbols=self.symbols,
+                signal_date=FIRST_SIGNAL,
+                adapter=no_pf,
+            )
+        self.assertIn("adapter_missing_price_field_adj_close", str(caught.exception))
+        self.assertEqual(no_pf.calls, 0)
+
+        boom = _InternalTypeErrorAdapter()
+        with self.assertRaises(V2FeederError):
+            load_payloads(
+                symbols=self.symbols,
+                signal_date=FIRST_SIGNAL,
+                adapter=boom,
+            )
+        self.assertEqual(boom.calls, 1)
+
+    def test_load_payloads_rejects_mixed_date_root_fallback_and_bad_lookback(self) -> None:
+        date_dir = self.fixtures_dir / FIRST_SIGNAL
+        date_dir.mkdir()
+        (date_dir / "SPY.json").write_bytes(self.payloads["SPY"])
+        with self.assertRaises(V2FeederError):
+            load_payloads(
+                symbols=self.symbols,
+                signal_date=FIRST_SIGNAL,
+                fixtures_dir=self.fixtures_dir,
+            )
+        with self.assertRaises(V2FeederError):
+            load_payloads(
+                symbols=self.symbols,
+                signal_date=FIRST_SIGNAL,
+                fixtures_dir=self.fixtures_dir,
+                lookback_days=10,
+            )
+
+    def test_calendar_composition_rejects_rule_mismatch_and_handles_midmonth_tail_coverage(
+        self,
+    ) -> None:
+        v1 = load_calendar_spec(REPO_ROOT / "specs" / "csa22-v1")
+        v2 = load_calendar_spec(REPO_ROOT / "specs" / "csa22-v2")
+        bad_v2 = {
+            **v2,
+            "rules": {**v2["rules"], "timezone": "UTC"},
+        }
+        with self.assertRaises(V2FeederError):
+            compose_calendar_specs([v1, bad_v2])
+        with self.assertRaises(V2FeederError):
+            compose_calendar_specs([{"spec_digest": "abc"}])  # type: ignore[list-item]
+
+        partial_v2 = {
+            **v2,
+            "rules": {**v2["rules"], "coverage_end_date": "2026-06-15"},
+        }
+        composed_partial = compose_calendar_specs([v1, partial_v2])
+        mid = dry_run_v2_feeder(
+            signal_date="2026-06-12",
+            spec=self.spec,
+            payloads=self.payloads,
+            calendar_spec=composed_partial,
+            prior_regime_risk_on=True,
+        )
+        self.assertTrue(mid["is_valid"])
+
+        with self.assertRaises(V2FeederError) as caught:
+            dry_run_v2_feeder(
+                signal_date="2025-05-30",
+                spec=self.spec,
+                payloads=self.payloads,
+                calendar_spec=v1,
+                prior_regime_risk_on=True,
+            )
+        self.assertIn("insufficient_xnys_history", str(caught.exception))
 
 
 class CliTests(_FeederTestBase):

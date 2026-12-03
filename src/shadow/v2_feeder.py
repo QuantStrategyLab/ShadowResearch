@@ -36,6 +36,7 @@ from dataclasses import dataclass
 from datetime import date, timedelta
 from decimal import Decimal, InvalidOperation
 import hashlib
+import inspect
 import json
 import math
 import os
@@ -83,13 +84,22 @@ FORBIDDEN_CHAIN_PREFIX = "prod-"
 DEFAULT_LOOKBACK_DAYS = 550
 MIN_LOOKBACK_DAYS = 450
 MAX_LOOKBACK_DAYS = 1500
-CORE_EQUITY_SYMBOLS = ("QLD", "QQQ")
 _HISTORY_SYMBOL = "SPY"
 
 _SIGNAL_DATE_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 _SYMBOL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$")
+_CHAIN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _RESERVED_LANE_DIR_NAME = "prod-sh2-v2"
+_CALENDAR_RULE_MAP_KEYS = ("holidays", "unscheduled_closures", "early_closes")
+_CALENDAR_META_KEYS = frozenset(
+    {
+        *_CALENDAR_RULE_MAP_KEYS,
+        "coverage_start_date",
+        "coverage_end_date",
+        "calendar_version",
+    }
+)
 _ALLOWED_LANE_ENTRIES = frozenset(
     {
         "records.jsonl",
@@ -113,11 +123,18 @@ class V2FeederError(ValueError):
 
 def validate_chain_id(chain_id: object) -> str:
     """Return a permitted shadow chain id or raise ``V2FeederError``."""
-    if not isinstance(chain_id, str) or not chain_id or chain_id != chain_id.strip():
-        raise V2FeederError("chain_id must be a non-empty string without whitespace")
-    if chain_id.startswith(FORBIDDEN_CHAIN_PREFIX):
+    if (
+        not isinstance(chain_id, str)
+        or not _CHAIN_ID_RE.fullmatch(chain_id)
+        or ".." in chain_id
+    ):
+        raise V2FeederError(
+            "chain_id must be a 1-64 char ASCII slug of alphanumerics, '.', '_', or '-' without '..'"
+        )
+    lowered = chain_id.casefold()
+    if lowered.startswith(FORBIDDEN_CHAIN_PREFIX):
         raise V2FeederError(f"chain_id is reserved for CLK-01 production: {chain_id!r}")
-    if chain_id in FORBIDDEN_CHAIN_IDS:
+    if lowered in FORBIDDEN_CHAIN_IDS:
         raise V2FeederError(f"chain_id is reserved for the SH-1 drill chain: {chain_id!r}")
     return chain_id
 
@@ -137,15 +154,15 @@ def _paths_overlap(left: Path, right: Path) -> bool:
             try:
                 if os.path.samefile(candidate, right):
                     return True
-            except OSError:
-                pass
+            except OSError as exc:
+                raise V2FeederError("protected path overlap check failed") from exc
     for candidate in (right, *right.parents):
         if candidate.exists() and left.exists():
             try:
                 if os.path.samefile(candidate, left):
                     return True
-            except OSError:
-                pass
+            except OSError as exc:
+                raise V2FeederError("protected path overlap check failed") from exc
     return False
 
 
@@ -162,10 +179,12 @@ def _assert_valid_v2_lane_directory(root: Path) -> None:
         resolved = root.resolve()
     except (OSError, RuntimeError) as exc:
         raise V2FeederError(f"lane_dir is unresolvable: {str(root)!r}") from exc
-    if _RESERVED_LANE_DIR_NAME in root.parts or _RESERVED_LANE_DIR_NAME in resolved.parts:
-        raise V2FeederError(
-            f"lane_dir is reserved for CLK-01 production: {str(root)!r}"
-        )
+    for part in (*root.parts, *resolved.parts):
+        lowered = part.casefold()
+        if lowered == _RESERVED_LANE_DIR_NAME or lowered.startswith(FORBIDDEN_CHAIN_PREFIX):
+            raise V2FeederError(
+                f"lane_dir is reserved for CLK-01 production: {str(root)!r}"
+            )
     prod_default_root = Path("/var/lib/shadow").resolve()
     if _paths_overlap(resolved, prod_default_root):
         raise V2FeederError(
@@ -250,6 +269,35 @@ def _merge_calendar_rule_map(
         merged[key] = value
 
 
+def _parse_calendar_spec_entry(spec: object) -> tuple[dict[str, Any], dict[str, Any], date, date, str, str]:
+    if not isinstance(spec, Mapping):
+        raise V2FeederError("C-SA-22 calendar spec must be a mapping")
+    rules = spec.get("rules")
+    if not isinstance(rules, Mapping):
+        raise V2FeederError("C-SA-22 calendar spec must carry a rules mapping")
+    try:
+        start_raw = str(rules["coverage_start_date"])
+        end_raw = str(rules["coverage_end_date"])
+        start = date.fromisoformat(start_raw)
+        end = date.fromisoformat(end_raw)
+    except (KeyError, TypeError, ValueError) as exc:
+        raise V2FeederError("C-SA-22 calendar spec has invalid coverage dates") from exc
+    if start > end:
+        raise V2FeederError(
+            f"C-SA-22 calendar coverage is inverted: {start.isoformat()} > {end.isoformat()}"
+        )
+    calendar_version = rules.get("calendar_version")
+    if not isinstance(calendar_version, str) or not calendar_version.strip():
+        raise V2FeederError("C-SA-22 calendar spec requires a non-empty calendar_version")
+    spec_digest = spec.get("spec_digest")
+    if not isinstance(spec_digest, str) or not spec_digest.strip():
+        raise V2FeederError("C-SA-22 calendar spec requires a non-empty spec_digest")
+    for name in _CALENDAR_RULE_MAP_KEYS:
+        if name in rules and not isinstance(rules[name], Mapping):
+            raise V2FeederError(f"C-SA-22 rule map {name!r} must be a mapping")
+    return dict(spec), dict(rules), start, end, calendar_version, spec_digest
+
+
 def compose_calendar_specs(specs: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     """Merge contiguous yearly C-SA-22 packages into one resolution spec.
 
@@ -260,43 +308,50 @@ def compose_calendar_specs(specs: Sequence[Mapping[str, Any]]) -> dict[str, Any]
     """
     if not specs:
         raise V2FeederError("at least one C-SA-22 calendar spec is required")
-    ordered = sorted(
-        (dict(item) for item in specs),
-        key=lambda item: str(item["rules"]["coverage_start_date"]),
+    parsed = sorted(
+        (_parse_calendar_spec_entry(item) for item in specs),
+        key=lambda item: item[2],
     )
-    first_rules = ordered[0]["rules"]
+    first_spec, first_rules, first_start, first_end, _, _ = parsed[0]
     merged_rules = dict(first_rules)
-    merged_rules["coverage_start_date"] = str(first_rules["coverage_start_date"])
-    merged_rules["coverage_end_date"] = str(first_rules["coverage_end_date"])
-    for name in ("holidays", "unscheduled_closures", "early_closes"):
+    for name in _CALENDAR_RULE_MAP_KEYS:
         merged_rules[name] = dict(first_rules.get(name, {}))
+    first_meta_keys = {key for key in first_rules if key not in _CALENDAR_META_KEYS}
 
-    expected_start = date.fromisoformat(str(first_rules["coverage_start_date"]))
-    expected_end = date.fromisoformat(str(first_rules["coverage_end_date"]))
+    expected_start = first_start
+    expected_end = first_end
     calendars: list[str] = []
     digests: list[str] = []
-    for spec in ordered:
-        rules = spec["rules"]
-        start = date.fromisoformat(str(rules["coverage_start_date"]))
-        end = date.fromisoformat(str(rules["coverage_end_date"]))
+    for spec, rules, start, end, version, digest in parsed:
         if start != expected_start:
             raise V2FeederError(
                 "C-SA-22 calendar coverage must be contiguous: "
                 f"expected {expected_start.isoformat()}, got {start.isoformat()}"
             )
-        for name in ("holidays", "unscheduled_closures", "early_closes"):
+        meta_keys = {key for key in rules if key not in _CALENDAR_META_KEYS}
+        if meta_keys != first_meta_keys:
+            raise V2FeederError(
+                "conflicting C-SA-22 rule keys across packages: "
+                f"{sorted(meta_keys ^ first_meta_keys)}"
+            )
+        for key in first_meta_keys:
+            if rules[key] != first_rules[key]:
+                raise V2FeederError(
+                    f"conflicting C-SA-22 rule configuration across packages: {key}"
+                )
+        for name in _CALENDAR_RULE_MAP_KEYS:
             _merge_calendar_rule_map(merged_rules[name], rules.get(name, {}), name)
         expected_start = end + timedelta(days=1)
         expected_end = max(expected_end, end)
-        calendars.append(str(rules.get("calendar_version", "")))
-        digests.append(str(spec.get("spec_digest", "")))
+        calendars.append(version)
+        digests.append(digest)
 
-    merged_rules["coverage_start_date"] = str(first_rules["coverage_start_date"])
+    merged_rules["coverage_start_date"] = first_start.isoformat()
     merged_rules["coverage_end_date"] = expected_end.isoformat()
     merged_rules["calendar_version"] = "+".join(calendars)
     spec_digest = hashlib.sha256("|".join(digests).encode("utf-8")).hexdigest()
     return {
-        "spec_dir": "+".join(str(spec.get("spec_dir", "")) for spec in ordered),
+        "spec_dir": "+".join(str(item[0].get("spec_dir", "")) for item in parsed),
         "spec_digest": spec_digest,
         "rules": merged_rules,
     }
@@ -465,7 +520,6 @@ def derive_required_symbols(spec: V2PolicySpec) -> tuple[str, ...]:
     raw_symbols.add(spec.policy.cash_proxy)
     raw_symbols.add(spec.bucket_b_symbol)
     raw_symbols.update(symbol for symbol, _ in spec.policy.core_equity)
-    raw_symbols.update(CORE_EQUITY_SYMBOLS)
     raw_symbols.add(_HISTORY_SYMBOL)
     symbols = _validate_unique_symbols(raw_symbols)
     return tuple(sorted(symbols))
@@ -616,29 +670,28 @@ def load_payloads(
     validated_symbols = _validate_unique_symbols(symbols)
     payloads: dict[str, bytes] = {}
     fixture_root = Path(fixtures_dir) if fixtures_dir is not None else None
-    if fixture_root is not None and not fixture_root.is_dir():
-        raise V2FeederError("fixtures_dir does not exist")
+    active_fixture_dir: Path | None = None
+    if fixture_root is not None:
+        if fixture_root.is_symlink() or not fixture_root.is_dir():
+            raise V2FeederError("fixtures_dir does not exist")
+        date_dir = fixture_root / signal_date
+        if date_dir.is_symlink():
+            raise V2FeederError(f"fixture directory must not be a symlink: {signal_date}")
+        if date_dir.exists():
+            if not date_dir.is_dir():
+                raise V2FeederError(f"fixture date path is not a directory: {signal_date}")
+            active_fixture_dir = date_dir
+        else:
+            active_fixture_dir = fixture_root
 
     fetcher = adapter if adapter is not None else (None if fixture_root else TiingoDailyAdapter())
-    bounded_lookback = (
-        validate_lookback_days(lookback_days)
-        if fixture_root is None
-        else DEFAULT_LOOKBACK_DAYS
-    )
+    bounded_lookback = validate_lookback_days(lookback_days)
     for symbol in validated_symbols:
-        if fixture_root is not None:
-            date_dir = fixture_root / signal_date
-            if date_dir.is_symlink():
-                raise V2FeederError(f"fixture directory must not be a symlink: {signal_date}")
-            candidates = (
-                _symbol_json_path(date_dir, symbol),
-                _symbol_json_path(fixture_root, symbol),
-            )
-            for candidate_path in candidates:
-                if candidate_path.is_symlink():
-                    raise V2FeederError(f"fixture file must not be a symlink: {symbol}")
-            selected_path = next((path for path in candidates if path.is_file()), None)
-            if selected_path is None:
+        if active_fixture_dir is not None:
+            selected_path = _symbol_json_path(active_fixture_dir, symbol)
+            if selected_path.is_symlink():
+                raise V2FeederError(f"fixture file must not be a symlink: {symbol}")
+            if not selected_path.is_file():
                 raise V2FeederError(f"fixture_missing:{symbol}:{signal_date}")
             try:
                 raw = selected_path.read_bytes()
@@ -681,21 +734,38 @@ def _fetch_adjusted_close(
     if not callable(fetch):
         raise V2FeederError("adapter_missing_fetch_bytes_for_session")
     try:
-        return fetch(
-            symbol,
-            signal_date,
-            lookback_days=lookback_days,
-            price_field="adjClose",
-        )
-    except TypeError as exc:
-        if "price_field" not in str(exc):
-            raise
-        return fetch(symbol, signal_date, lookback_days=lookback_days)
+        signature = inspect.signature(fetch)
+    except (TypeError, ValueError) as exc:
+        raise V2FeederError("adapter_signature_uninspectable") from exc
+    supports_price_field = "price_field" in signature.parameters or any(
+        parameter.kind == inspect.Parameter.VAR_KEYWORD
+        for parameter in signature.parameters.values()
+    )
+    if not supports_price_field:
+        raise V2FeederError("adapter_missing_price_field_adj_close")
+    return fetch(
+        symbol,
+        signal_date,
+        lookback_days=lookback_days,
+        price_field="adjClose",
+    )
 
 
 # ---------------------------------------------------------------------------
 # Causal series construction
 # ---------------------------------------------------------------------------
+
+
+def _calendar_coverage_bounds(calendar_spec: Mapping[str, Any]) -> tuple[date, date]:
+    try:
+        rules = calendar_spec["rules"]
+        coverage_start = date.fromisoformat(str(rules["coverage_start_date"]))
+        coverage_end = date.fromisoformat(str(rules["coverage_end_date"]))
+    except (KeyError, TypeError, ValueError) as exc:
+        raise V2FeederError("C-SA-22 calendar spec has no usable coverage window") from exc
+    if coverage_start > coverage_end:
+        raise V2FeederError("C-SA-22 calendar spec has an inverted coverage window")
+    return coverage_start, coverage_end
 
 
 def _trailing_xnys_sessions(
@@ -705,6 +775,8 @@ def _trailing_xnys_sessions(
 ) -> tuple[str, ...]:
     if count <= 0:
         raise V2FeederError("session count must be positive")
+    coverage_start, coverage_end = _calendar_coverage_bounds(calendar_spec)
+    resolve_calendar_session(signal_date, calendar_spec)
     sessions = [signal_date]
     cursor = signal_date
     while len(sessions) < count:
@@ -713,6 +785,12 @@ def _trailing_xnys_sessions(
             raise V2FeederError(
                 f"insufficient_xnys_history:{signal_date}: need {count} sessions"
             )
+        prev_day = _require_date(previous, "session_date")
+        if prev_day < coverage_start or prev_day > coverage_end:
+            raise V2FeederError(
+                f"insufficient_xnys_history:{signal_date}: need {count} sessions within coverage"
+            )
+        resolve_calendar_session(previous, calendar_spec)
         sessions.append(previous)
         cursor = previous
     return tuple(reversed(sessions))
@@ -723,12 +801,7 @@ def _completed_month_end_sessions(
     calendar_spec: Mapping[str, Any],
 ) -> tuple[str, ...]:
     """Return every completed month-end XNYS session <= signal_date."""
-    try:
-        rules = calendar_spec["rules"]
-        coverage_start = date.fromisoformat(str(rules["coverage_start_date"]))
-        coverage_end = date.fromisoformat(str(rules["coverage_end_date"]))
-    except (KeyError, TypeError, ValueError) as exc:
-        raise V2FeederError("C-SA-22 calendar spec has no usable coverage window") from exc
+    coverage_start, coverage_end = _calendar_coverage_bounds(calendar_spec)
     signal_day = date.fromisoformat(signal_date)
     if signal_day < coverage_start or signal_day > coverage_end:
         raise V2FeederError("signal_date is outside C-SA-22 calendar coverage")
@@ -737,17 +810,29 @@ def _completed_month_end_sessions(
     year, month = coverage_start.year, coverage_start.month
     while (year, month) <= (signal_day.year, signal_day.month):
         last_day = _calendar.monthrange(year, month)[1]
-        candidate = date(year, month, last_day)
+        month_end = date(year, month, last_day)
+        probe_end = min(month_end, coverage_end)
+        candidate = probe_end
+        resolved_trading_day = False
         while candidate >= coverage_start and candidate.month == month:
             try:
                 session = resolve_session("XNYS", candidate.isoformat(), spec=dict(calendar_spec))
             except (ValueError, KeyError) as exc:
                 raise V2FeederError(f"month_end_calendar_failed:{candidate.isoformat()}") from exc
             if session.get("is_trading_day") and not session.get("blocks_eligibility"):
+                resolved_trading_day = True
+                if probe_end < month_end and candidate <= signal_day:
+                    raise V2FeederError(
+                        f"month_end_calendar_failed:{(coverage_end + timedelta(days=1)).isoformat()}"
+                    )
                 if candidate <= signal_day:
                     month_ends.append(candidate.isoformat())
                 break
             candidate -= timedelta(days=1)
+        if not resolved_trading_day and probe_end < month_end:
+            raise V2FeederError(
+                f"month_end_calendar_failed:{(coverage_end + timedelta(days=1)).isoformat()}"
+            )
         year, month = (year + 1, 1) if month == 12 else (year, month + 1)
     if not month_ends:
         raise V2FeederError(f"no_completed_month_end_sessions:{signal_date}")
@@ -897,6 +982,8 @@ def _read_verified_records_readonly(
     repairing a stale head or adding a missing trailing newline.
     """
     head_path = root / "head.json"
+    if head_path.is_symlink():
+        raise V2FeederError("lane head path must not be a symlink")
     if not head_path.is_file():
         raise V2FeederError("lane_head_missing")
     try:
@@ -907,6 +994,8 @@ def _read_verified_records_readonly(
     validate_chain_id(chain_id)
 
     records_path = root / "records.jsonl"
+    if records_path.is_symlink():
+        raise V2FeederError("lane records path must not be a symlink")
     records_bytes = b""
     if records_path.exists():
         if not records_path.is_file():
@@ -959,6 +1048,8 @@ def _read_verified_records_readonly(
 
     anchor_path = root / "anchor.json"
     proof_path = root / "records.jsonl.ots"
+    if anchor_path.is_symlink() or proof_path.is_symlink():
+        raise V2FeederError("lane anchor files must not be symlinks")
     has_anchor = anchor_path.exists()
     has_proof = proof_path.exists()
     if has_anchor != has_proof:
@@ -1542,44 +1633,214 @@ def dry_run_v2_feeder(
     return _result_summary(mode="dry-run", status="dry_run", plan=plan)
 
 
-def _recover_interrupted_append(lane_dir: Path, chain_id: str) -> None:
-    """Repair a stale or missing unanchored ``head.json`` before an append.
+def _has_anchor_marker(lane_dir: Path) -> bool:
+    anchor_path = lane_dir / "anchor.json"
+    proof_path = lane_dir / "records.jsonl.ots"
+    return (
+        anchor_path.is_symlink()
+        or proof_path.is_symlink()
+        or anchor_path.exists()
+        or proof_path.exists()
+    )
 
-    If an earlier ``V2ShadowLane.append()`` wrote ``records.jsonl`` durably but
-    failed while updating ``head.json``, the feeder kept the archive on disk.
-    Reconcile under the writer lock before ``build_v2_feeder_plan`` runs its
-    strict preflight, while leaving ``dry-run`` and ``replay`` read-only.
+
+def _read_recovery_head(lane_dir: Path, resolved_chain: str) -> dict[str, Any] | None:
+    head_path = lane_dir / "head.json"
+    if not head_path.exists() and not head_path.is_symlink():
+        return None
+    if head_path.is_symlink() or not head_path.is_file():
+        raise V2FeederError("lane head path is not a regular file")
+    try:
+        head = _load_json_object(head_path.read_bytes(), "lane head")
+    except OSError as exc:
+        raise V2FeederError("lane head is unreadable") from exc
+    raw_count = head.get("count")
+    if isinstance(raw_count, bool) or not isinstance(raw_count, int):
+        raise V2FeederError("lane head does not match the records")
+    head_chain = validate_chain_id(head.get("chain_id"))
+    if head_chain != resolved_chain:
+        raise V2FeederError(
+            f"chain_id does not match existing lane: {resolved_chain!r} != {head_chain!r}"
+        )
+    return head
+
+
+def _is_verified_pre_record_archive(
+    archive_dir: Path,
+    *,
+    chain_id: str,
+    prev_record_sha256: str,
+    last_signal_date: str,
+    expected_spec_digest: str,
+) -> bool:
+    """Return True when ``archive_dir`` matches an interrupted pre-record publish."""
+    name = archive_dir.name
+    if archive_dir.is_symlink() or not archive_dir.is_dir() or not _SIGNAL_DATE_RE.fullmatch(name):
+        return False
+    try:
+        date.fromisoformat(name)
+    except ValueError:
+        return False
+    if last_signal_date and name <= last_signal_date:
+        return False
+    manifest_path = archive_dir / "manifest.json"
+    if manifest_path.is_symlink() or not manifest_path.is_file():
+        return False
+    try:
+        manifest = _load_json_object(manifest_path.read_bytes(), "archive manifest")
+    except (OSError, V2FeederError):
+        return False
+    if manifest.get("schema") != ARCHIVE_SCHEMA:
+        return False
+    if manifest.get("signal_date") != name or manifest.get("chain_id") != chain_id:
+        return False
+    if manifest.get("prev_record_sha256") != prev_record_sha256:
+        return False
+    if expected_spec_digest and manifest.get("spec_digest") != expected_spec_digest:
+        return False
+    raw_symbols = manifest.get("required_symbols")
+    digests = manifest.get("payload_sha256")
+    if (
+        not isinstance(raw_symbols, list)
+        or not raw_symbols
+        or not isinstance(digests, Mapping)
+    ):
+        return False
+    try:
+        symbols = _validate_unique_symbols(raw_symbols)
+    except V2FeederError:
+        return False
+    if set(digests.keys()) != set(symbols):
+        return False
+    allowed_entries = {"manifest.json"} | {f"{symbol}.json" for symbol in symbols}
+    try:
+        entries = list(archive_dir.iterdir())
+    except OSError:
+        return False
+    if {entry.name for entry in entries} != allowed_entries:
+        return False
+    for entry in entries:
+        if entry.is_symlink() or not entry.is_file():
+            return False
+    for symbol in symbols:
+        expected_hash = digests.get(symbol)
+        if not isinstance(expected_hash, str) or not _HEX64_RE.fullmatch(expected_hash):
+            return False
+        try:
+            raw = _symbol_json_path(archive_dir, symbol).read_bytes()
+        except OSError:
+            return False
+        if hashlib.sha256(raw).hexdigest() != expected_hash:
+            return False
+    return True
+
+
+def _has_recoverable_interrupt_state(lane_dir: Path) -> bool:
+    if not lane_dir.exists() or _has_anchor_marker(lane_dir):
+        return False
+    records_path = lane_dir / "records.jsonl"
+    if records_path.is_symlink() or records_path.exists():
+        return True
+    archive_root = lane_dir / "archive"
+    if archive_root.is_symlink() or not archive_root.is_dir():
+        return False
+    try:
+        entries = list(archive_root.iterdir())
+    except OSError:
+        return False
+    for entry in entries:
+        if entry.is_symlink() or not entry.is_dir():
+            continue
+        if entry.name.startswith(".staging-"):
+            return True
+        manifest_path = entry / "manifest.json"
+        if (
+            _SIGNAL_DATE_RE.fullmatch(entry.name)
+            and not manifest_path.is_symlink()
+            and manifest_path.is_file()
+        ):
+            return True
+    return False
+
+
+def _recover_interrupted_append(lane_dir: Path, chain_id: str) -> None:
+    """Repair interrupted unanchored head writes and pre-record archives on append.
+
+    If a previous ``append`` crashed after publishing ``archive/<signal_date>``
+    (or leaving a ``.staging-*`` directory) before durably committing to
+    ``records.jsonl``, or after writing ``records.jsonl`` before updating
+    ``head.json``, reconcile under the writer lock before ``build_v2_feeder_plan``
+    runs its strict preflight. ``dry-run`` and ``replay`` remain strictly
+    read-only.
     """
     resolved_chain = validate_chain_id(chain_id)
-    records_path = lane_dir / "records.jsonl"
-    if not records_path.exists():
+    if not _has_recoverable_interrupt_state(lane_dir):
         return
-    if records_path.is_symlink() or not records_path.is_file():
-        raise V2FeederError("lane records path is not a file")
-    if (lane_dir / "anchor.json").exists() or (lane_dir / "records.jsonl.ots").exists():
-        return
-    head_path = lane_dir / "head.json"
-    effective_chain = resolved_chain
-    if head_path.exists():
-        if head_path.is_symlink() or not head_path.is_file():
-            raise V2FeederError("lane head path is not a regular file")
+    initial_head = _read_recovery_head(lane_dir, resolved_chain)
+    effective_chain = str(initial_head["chain_id"]) if initial_head is not None else resolved_chain
+    lane = V2ShadowLane(lane_dir, chain_id=effective_chain)
+    with lane._locked():
+        if _has_anchor_marker(lane_dir):
+            return
+        records_path = lane_dir / "records.jsonl"
+        if records_path.is_symlink() or (records_path.exists() and not records_path.is_file()):
+            raise V2FeederError("lane records path is not a file")
+        head = _read_recovery_head(lane_dir, resolved_chain)
+        if records_path.exists():
+            try:
+                records, reconciled_head = lane._reconcile_locked(repair=True)
+            except V2LaneError as exc:
+                raise V2FeederError(f"lane_chain_invalid: {exc}") from exc
+            recorded_dates = {str(item["envelope"]["signal_date"]) for item in records}
+            expected_prev = str(reconciled_head["last_envelope_sha256"])
+            expected_last_date = str(reconciled_head["last_signal_date"])
+            expected_spec_digest = str(reconciled_head["spec_digest"])
+        else:
+            if head is not None and (
+                head.get("count") != 0
+                or head.get("last_envelope_sha256") != GENESIS_PREV_RECORD_SHA256
+            ):
+                return
+            recorded_dates = set()
+            expected_prev = GENESIS_PREV_RECORD_SHA256
+            expected_last_date = ""
+            expected_spec_digest = ""
+
+        archive_root = lane_dir / "archive"
+        if archive_root.is_symlink() or not archive_root.is_dir():
+            return
         try:
-            head = _load_json_object(head_path.read_bytes(), "lane head")
-        except OSError as exc:
-            raise V2FeederError("lane head is unreadable") from exc
-        raw_count = head.get("count")
-        if isinstance(raw_count, bool) or not isinstance(raw_count, int):
-            raise V2FeederError("lane head does not match the records")
-        head_chain = validate_chain_id(head.get("chain_id"))
-        if head_chain != resolved_chain:
-            raise V2FeederError(
-                f"chain_id does not match existing lane: {resolved_chain!r} != {head_chain!r}"
-            )
-        effective_chain = head_chain
-    try:
-        V2ShadowLane(lane_dir, chain_id=effective_chain).verify_chain(repair=True)
-    except V2LaneError as exc:
-        raise V2FeederError(f"lane_chain_invalid: {exc}") from exc
+            if archive_root.resolve().parent != lane_dir.resolve():
+                return
+            entries = list(archive_root.iterdir())
+        except OSError:
+            return
+        cleaned = False
+        remaining: list[Path] = []
+        for entry in entries:
+            if entry.name.startswith(".staging-") and not entry.is_symlink() and entry.is_dir():
+                shutil.rmtree(entry)
+                cleaned = True
+            elif entry.name not in recorded_dates:
+                remaining.append(entry)
+        if len(remaining) == 1 and _is_verified_pre_record_archive(
+            remaining[0],
+            chain_id=effective_chain,
+            prev_record_sha256=expected_prev,
+            last_signal_date=expected_last_date,
+            expected_spec_digest=expected_spec_digest,
+        ):
+            shutil.rmtree(remaining[0])
+            cleaned = True
+        if cleaned:
+            _fsync_directory(archive_root)
+            try:
+                has_remaining = any(archive_root.iterdir())
+            except OSError:
+                has_remaining = True
+            if not recorded_dates and not has_remaining:
+                _prune_empty_directory(archive_root)
+                _fsync_directory(lane_dir)
 
 
 def append_v2_lane_record(
