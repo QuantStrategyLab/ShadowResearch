@@ -54,7 +54,7 @@ from shadow.v2_lane import V2ShadowLane
 
 REPO_ROOT = _REPO_ROOT
 PYPROJECT = REPO_ROOT / "pyproject.toml"
-PINNED_SHA = "533d2857e275a18e6ade57270f234276b7dddeb9"
+PINNED_SHA = "748f63944ff156b102ac5577e9d74c2f81f86462"
 PIN_URL = (
     "git+https://github.com/QuantStrategyLab/QuantPlatformKit.git@" + PINNED_SHA
 )

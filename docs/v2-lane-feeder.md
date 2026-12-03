@@ -13,7 +13,7 @@ authority: every record carries `clock_started=false`, `orders_placed=0`, and
 commit SHA:
 
 ```text
-quant-platform-kit @ git+https://github.com/QuantStrategyLab/QuantPlatformKit.git@533d2857e275a18e6ade57270f234276b7dddeb9
+quant-platform-kit @ git+https://github.com/QuantStrategyLab/QuantPlatformKit.git@748f63944ff156b102ac5577e9d74c2f81f86462
 ```
 
 The V2 signal math stays in `quant_platform_kit.risk.v2_policy` and
