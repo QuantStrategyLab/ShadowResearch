@@ -26,6 +26,7 @@ import json
 import os
 from pathlib import Path
 import re
+import threading
 from typing import Any, Iterator
 
 from shadow.ledger import sha256_canonical
@@ -136,6 +137,28 @@ def verify_payload(payload: Mapping[str, Any], envelope: Mapping[str, Any]) -> N
         raise V2LaneError("payload_sha256 does not match the payload record_sha256")
 
 
+_LANE_RLOCKS_GUARD = threading.Lock()
+_LANE_RLOCKS: dict[Path, threading.RLock] = {}
+_LOCK_DEPTHS = threading.local()
+
+
+def _lane_rlock(root: Path) -> threading.RLock:
+    with _LANE_RLOCKS_GUARD:
+        lock = _LANE_RLOCKS.get(root)
+        if lock is None:
+            lock = threading.RLock()
+            _LANE_RLOCKS[root] = lock
+        return lock
+
+
+def _active_lock_depths() -> dict[Path, int]:
+    depths = getattr(_LOCK_DEPTHS, "depths", None)
+    if depths is None:
+        depths = {}
+        _LOCK_DEPTHS.depths = depths
+    return depths
+
+
 class V2ShadowLane:
     """A single-writer append-only chain for V2 drill records."""
 
@@ -202,13 +225,27 @@ class V2ShadowLane:
 
     @contextmanager
     def _locked(self) -> Iterator[None]:
-        self.root.mkdir(parents=True, exist_ok=True)
-        with self.lock_path.open("a+") as handle:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
-            try:
-                yield
-            finally:
-                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        key = self.root.resolve()
+        rlock = _lane_rlock(key)
+        depths = _active_lock_depths()
+        with rlock:
+            depth = depths.get(key, 0)
+            if depth > 0:
+                depths[key] = depth + 1
+                try:
+                    yield
+                finally:
+                    depths[key] = depth
+                return
+            self.root.mkdir(parents=True, exist_ok=True)
+            with self.lock_path.open("a+") as handle:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+                depths[key] = 1
+                try:
+                    yield
+                finally:
+                    depths.pop(key, None)
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
     def _read_head(self) -> dict[str, Any]:
         if not self.head_path.exists():
