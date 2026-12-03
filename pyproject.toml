@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "shadow-research"
+version = "0.1.0"
+description = "SHADOW-N read-only research lane: CLK-01 feeder, ledger, and V2 shadow tools."
+requires-python = ">=3.12"
+dependencies = [
+  "quant-platform-kit @ git+https://github.com/QuantStrategyLab/QuantPlatformKit.git@533d2857e275a18e6ade57270f234276b7dddeb9",
+]
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]

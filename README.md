@@ -30,7 +30,8 @@ B0 = USD 50,000 (a record, not real money); H = 0.
 - `docs/` — batch briefs, probe reports, acceptance pack, and scheduler runbook.
 - `specs/` — pinned specification packages consumed by digest
   (C-SA-22 calendar spec package is published here by the coordinator).
-- `src/` — feeder, sizing stack, ledger, OpenTimestamps client/verifier, replay, scheduler, acceptance pack.
+- `src/` — feeder, sizing stack, ledger, OpenTimestamps client/verifier, replay, scheduler, acceptance pack,
+  and the read-only V2 feeder ([`docs/v2-lane-feeder.md`](docs/v2-lane-feeder.md)).
 - `tests/` — unit and fixture suites.
 - Ledger data (records, receipts, raw market bytes) is committed to a
   dedicated append-only data branch, never to `main`.
@@ -38,10 +39,12 @@ B0 = USD 50,000 (a record, not real money); H = 0.
 ## Local verification
 
 ```sh
+python -m pip install --no-cache-dir -e .
 python3 -m unittest discover -s tests
 python3 demo/run_demo.py
 PYTHONPATH=src python3 -m shadow.scheduler dry-run
 PYTHONPATH=src python3 -m shadow.acceptance
+python3 -m shadow.v2_feeder --help
 ```
 
 ## Operating constraints
