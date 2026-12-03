@@ -441,6 +441,84 @@ class AppendAndHysteresisTests(_FeederTestBase):
                 )
         self.assert_no_lane_writes()
 
+    def test_interrupted_head_write_recovers_on_next_append_while_read_paths_stay_strict(self) -> None:
+        with mock.patch.object(
+            V2ShadowLane,
+            "_write_head",
+            side_effect=OSError("simulated head write failure"),
+        ):
+            with self.assertRaises(OSError):
+                append_v2_lane_record(
+                    lane_dir=self.lane_dir,
+                    signal_date=FIRST_SIGNAL,
+                    spec=self.spec,
+                    payloads=self.payloads,
+                    calendar_spec=self.calendar,
+                    prior_regime_risk_on=True,
+                )
+        head_path = self.lane_dir / "head.json"
+        self.assertFalse(head_path.exists())
+        self.assertTrue((self.lane_dir / "records.jsonl").is_file())
+        self.assertTrue((self.lane_dir / "archive" / FIRST_SIGNAL).is_dir())
+
+        with self.assertRaises(V2FeederError):
+            dry_run_v2_feeder(
+                signal_date=MID_MONTH_SIGNAL,
+                lane_dir=self.lane_dir,
+                spec=self.spec,
+                payloads=self.payloads,
+                calendar_spec=self.calendar,
+            )
+        with self.assertRaises(V2FeederError):
+            replay_v2_lane(self.lane_dir, spec=self.spec, calendar_spec=self.calendar)
+        self.assertFalse(head_path.exists())
+
+        real_write_head = V2ShadowLane._write_head
+        write_calls = 0
+
+        def fail_on_second_write(
+            lane_self: V2ShadowLane, head: dict[str, Any]
+        ) -> None:
+            nonlocal write_calls
+            write_calls += 1
+            if write_calls == 2:
+                raise OSError("simulated second head write failure")
+            real_write_head(lane_self, head)
+
+        with mock.patch.object(
+            V2ShadowLane,
+            "_write_head",
+            autospec=True,
+            side_effect=fail_on_second_write,
+        ):
+            with self.assertRaises(OSError):
+                append_v2_lane_record(
+                    lane_dir=self.lane_dir,
+                    signal_date=MID_MONTH_SIGNAL,
+                    spec=self.spec,
+                    payloads=self.payloads,
+                    calendar_spec=self.calendar,
+                )
+        stale_head = json.loads(head_path.read_text(encoding="utf-8"))
+        self.assertEqual(stale_head["count"], 1)
+
+        with self.assertRaises(V2FeederError):
+            replay_v2_lane(self.lane_dir, spec=self.spec, calendar_spec=self.calendar)
+
+        appended = append_v2_lane_record(
+            lane_dir=self.lane_dir,
+            signal_date=SECOND_SIGNAL,
+            spec=self.spec,
+            payloads=self.payloads,
+            calendar_spec=self.calendar,
+        )
+        self.assertEqual(appended["head"]["count"], 3)
+        replayed = replay_v2_lane(
+            self.lane_dir, spec=self.spec, calendar_spec=self.calendar
+        )
+        self.assertTrue(replayed["bit_for_bit_match"])
+        self.assertEqual(replayed["records"], 3)
+
     def test_production_and_sh1_chain_ids_are_rejected(self) -> None:
         for chain_id in ("prod-sh2-v2", "prod-anything", "drill-sh1-v1"):
             with self.subTest(chain_id=chain_id):

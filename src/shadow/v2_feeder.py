@@ -1542,6 +1542,46 @@ def dry_run_v2_feeder(
     return _result_summary(mode="dry-run", status="dry_run", plan=plan)
 
 
+def _recover_interrupted_append(lane_dir: Path, chain_id: str) -> None:
+    """Repair a stale or missing unanchored ``head.json`` before an append.
+
+    If an earlier ``V2ShadowLane.append()`` wrote ``records.jsonl`` durably but
+    failed while updating ``head.json``, the feeder kept the archive on disk.
+    Reconcile under the writer lock before ``build_v2_feeder_plan`` runs its
+    strict preflight, while leaving ``dry-run`` and ``replay`` read-only.
+    """
+    resolved_chain = validate_chain_id(chain_id)
+    records_path = lane_dir / "records.jsonl"
+    if not records_path.exists():
+        return
+    if records_path.is_symlink() or not records_path.is_file():
+        raise V2FeederError("lane records path is not a file")
+    if (lane_dir / "anchor.json").exists() or (lane_dir / "records.jsonl.ots").exists():
+        return
+    head_path = lane_dir / "head.json"
+    effective_chain = resolved_chain
+    if head_path.exists():
+        if head_path.is_symlink() or not head_path.is_file():
+            raise V2FeederError("lane head path is not a regular file")
+        try:
+            head = _load_json_object(head_path.read_bytes(), "lane head")
+        except OSError as exc:
+            raise V2FeederError("lane head is unreadable") from exc
+        raw_count = head.get("count")
+        if isinstance(raw_count, bool) or not isinstance(raw_count, int):
+            raise V2FeederError("lane head does not match the records")
+        head_chain = validate_chain_id(head.get("chain_id"))
+        if head_chain != resolved_chain:
+            raise V2FeederError(
+                f"chain_id does not match existing lane: {resolved_chain!r} != {head_chain!r}"
+            )
+        effective_chain = head_chain
+    try:
+        V2ShadowLane(lane_dir, chain_id=effective_chain).verify_chain(repair=True)
+    except V2LaneError as exc:
+        raise V2FeederError(f"lane_chain_invalid: {exc}") from exc
+
+
 def append_v2_lane_record(
     *,
     lane_dir: str | Path,
@@ -1560,7 +1600,9 @@ def append_v2_lane_record(
     code_digest: str | None = None,
 ) -> dict[str, Any]:
     """Archive the raw payloads and append one verified V2 shadow record."""
-    _assert_valid_v2_lane_directory(Path(lane_dir))
+    lane_path = Path(lane_dir)
+    _assert_valid_v2_lane_directory(lane_path)
+    _recover_interrupted_append(lane_path, chain_id)
     plan = build_v2_feeder_plan(
         signal_date=signal_date,
         lane_dir=lane_dir,
