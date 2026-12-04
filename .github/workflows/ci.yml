@@ -21,6 +21,10 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install package
-        run: python -m pip install --no-cache-dir -e .
+        run: python -m pip install --no-cache-dir -e . ruff import-linter
+      - name: Run Ruff
+        run: ruff check .
+      - name: Run import-linter architecture contract
+        run: PYTHONPATH=src lint-imports
       - name: Run unit tests
         run: python3 -m unittest discover -s tests
