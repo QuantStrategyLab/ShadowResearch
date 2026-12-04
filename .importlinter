@@ -1,0 +1,13 @@
+[importlinter]
+root_package = shadow
+
+[importlinter:contract:core_no_runtime_entrypoints]
+name = Core ledger, evaluator, and manifest must not import cloudrun_job or scheduler
+type = forbidden
+source_modules =
+    shadow.ledger
+    shadow.evaluator
+    shadow.manifest
+forbidden_modules =
+    shadow.cloudrun_job
+    shadow.scheduler
