@@ -128,3 +128,63 @@ and sorted.
   `kelly_applied=false` before append and again during replay.
 - Replay detects a tampered record, a tampered payload, a changed manifest
   input, and a missing archive file.
+
+## Scheduled forward observations
+
+Build `deploy/cloudrun/v2-s4.Dockerfile` from the repository root. Run a
+single-task job with retries disabled on `30 14,17 * * 1-5` in
+`America/New_York`. The independent `config/v2-s4-scheduler.json` selects
+14:30–15:00 on half days and 17:30–18:00 on regular sessions. Holidays
+and the early trigger on a regular session do nothing. The late trigger on
+a half day verifies the committed observation. A missed deadline fails
+without backfill. Retire the schedule after 250 verified observations.
+
+Bind the existing Tiingo secret as `TIINGO_API_KEY`. Set `V2_IMAGE_DIGEST`
+to the deployed image SHA-256 in hex, `V2_DATA_BUCKET` and `V2_HEAD_BUCKET`
+to distinct, empty, private buckets dedicated to this lane. The job identity
+needs object read and create only. Before the first scheduled session, the
+owner creates `genesis.json` in the head bucket with the first XNYS date
+(`start`), an explicit boolean `prior_regime_risk_on` and `previous` equal to
+the 64-zero genesis digest. Include an `identity` object with the approved
+`image` (64 hex characters, no prefix), `code` (runtime manifest SHA-256),
+`policy` (frozen V2 spec digest) and `calendar` (calendar spec digest).
+Pin the job to that immutable image and set the matching image digest in
+its environment.
+
+Before creating genesis, run the following in the reviewed source tree
+with its pinned dependencies and in the approved image using Python as the
+entrypoint. Use the matching hex result for `identity.code`.
+
+```bash
+PYTHONPATH=src python -c 'from shadow.v2_observation import code_manifest_digest; print(code_manifest_digest())'
+```
+
+The job recomputes the manifest from the installed `shadow` and
+`quant_platform_kit` packages (excluding `__pycache__`) and the S4 scheduler
+configuration. A mismatch in any of the four values stops the run before
+market data retrieval, archive restoration or publication, including missed
+session reports. Each record stores the computed manifest as `code_digest`.
+The chain id is `shadow-v2-<start>`. Keep the identity fixed throughout the window.
+
+Each execution rebuilds a temporary local lane from immutable daily ZIPs,
+checks trusted heads and detached OpenTimestamps proofs over the cumulative
+records, appends through the feeder and replays all archives. The ZIP stores
+one record, the session's raw inputs and manifest, and the detached proof.
+The manifest records `source` (Tiingo) and `retrieval_time_utc` at completion
+of the last fetch. That same instant is bound to the record as `recorded_at_utc`.
+Sealing the working lane would prevent further appends. The job publishes
+the ZIP first, then the dated trusted head with the archive digest. Both
+writes require generation zero. A committed head with a missing or corrupt
+archive stops the run. Preserve all objects for owner review.
+
+An expired deadline or a prior session without a committed head reserves
+that date's `<YYYY-MM-DD>.json` in the head bucket with `status=failed`.
+An uncommitted ZIP stays uncounted. Failure records never replace the last
+trusted head or supply a regime. The next on-time run continues from the
+last verified observation (or genesis), extending the window by each missed
+session. Never backfill. Failure logs include `session_date`, `stage` and
+a sanitized `reason` code. A gap can extend beyond the pinned calendar's
+coverage. Stop for owner review if the calendar cannot resolve a session.
+
+Only the observation count advances. The frozen candidate still requires
+`clock_started=false`, `kelly_applied=false` and `orders_placed=0`.
