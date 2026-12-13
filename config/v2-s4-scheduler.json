@@ -1,0 +1,6 @@
+{
+  "timezone": "America/New_York",
+  "regular": ["17:30", "18:00"],
+  "half_day": ["14:30", "15:00"],
+  "sessions": 250
+}
