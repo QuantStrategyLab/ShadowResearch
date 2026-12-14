@@ -324,11 +324,13 @@ class V2S4GenesisTests(unittest.TestCase):
         # No default start date variable in genesis workflow.
         self.assertNotIn("V2_S4_GENESIS_START", genesis_wf)
         self.assertNotIn("2026-12-01", genesis_wf)
-        self.assertIn("30 14,17 * * 1-5", deploy_wf)
-        self.assertIn("America/New_York", deploy_wf)
-        self.assertIn("--tasks=1", deploy_wf)
-        self.assertIn("--max-retries=0", deploy_wf)
-        self.assertIn("--parallelism=1", deploy_wf)
+        # Deploy workflow MUST be update-only (describe + update existing job; never create jobs or touch Cloud Scheduler).
+        self.assertIn("gcloud run jobs describe", deploy_wf)
+        self.assertIn("gcloud run jobs update", deploy_wf)
+        self.assertNotIn("gcloud run jobs deploy", deploy_wf)
+        self.assertNotIn("gcloud run jobs create", deploy_wf)
+        self.assertNotIn("gcloud scheduler", deploy_wf)
+        self.assertNotIn("V2_S4_SCHEDULER_NAME", deploy_wf)
         self.assertNotIn("ifGenerationMatch", deploy_wf)
         self.assertIn("deploy/cloudrun/v2_s4_genesis.py", genesis_wf)
 
