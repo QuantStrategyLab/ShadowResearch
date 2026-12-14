@@ -21,7 +21,7 @@ PYTHONPATH=src python3 -m pytest -q tests
 
 ## Naming and documentation
 
-- English is default; new document filenames use lowercase kebab-case (`README.md`, `AGENTS.md`, `CLAUDE.md` keep standard casing).
+- QuantStrategyLab is English-only: docs, UI, notifications, code and comments. Do not add Chinese text or zh-CN sibling files. New document filenames use lowercase kebab-case (`README.md`, `AGENTS.md`, `CLAUDE.md` keep standard casing).
 - Update `README.md` only when user-visible behavior, CLI, or configuration changes; never append PR narration or sections after `## License`.
 
 <!-- repository-files:begin -->
