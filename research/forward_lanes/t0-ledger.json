@@ -1,0 +1,23 @@
+{
+ "t0": "2026-12-15",
+ "data_snapshot_sha256": "36aae3cc77a07cb55936a4d791e04feb9258b7c2c84ca3f76e6cd548d626a698",
+ "code_hash": "75a2edca8822ed20832f075004e3552b1f8212fb",
+ "lane_config_sha256": "c67d9ea98531daf73f1c918ed9db6fd22fb3fa4bd43a1c1991cee747ae144f62",
+ "evaluation_dates_E1_then_every_126_sessions": [
+  "2027-06-16",
+  "2027-12-15",
+  "2028-06-09",
+  "2028-12-04",
+  "2029-05-29",
+  "2029-11-21"
+ ],
+ "day_1000_checkpoint_session": 1000,
+ "tolerances": {
+  "max_dd_worse_than_v2_pp": 0.5,
+  "growth_lag_pp_per_year": 1.0,
+  "record_completeness": 0.98,
+  "tracking_difference_tolerance": "written into lanes.json at T0"
+ },
+ "created_utc": "2026-12-14T21:36:10+00:00",
+ "note": "Frozen. No evaluation date is moved to wait for a better result or for coverage. Promotion is an Owner decision in the console; this script never promotes."
+}
