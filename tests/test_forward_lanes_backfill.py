@@ -82,6 +82,42 @@ class BackfillTest(unittest.TestCase):
         self.assertIn("GLD no data", log)
         self.assertEqual({x["close"] for x in rows(self.ledger) if x["ticker"] == "SHY"}, {"NA"})
 
+    def test_failed_fetch_is_retried_by_next_run(self):
+        calls = {"n": 0}
+
+        def flaky(ticker, day, backfill=False):
+            if ticker == "SHY" and calls["n"] == 0:
+                return None
+            return fetch_ok(ticker, day, backfill)
+        self.assertEqual(self.run_to("2027-01-05", fetch=flaky), 1 * 2)  # SHY fails on both sessions
+        shy = [x for x in rows(self.ledger) if x["ticker"] == "SHY"]
+        self.assertEqual({x["fetch_failed"] for x in shy}, {"true"})
+        self.assertEqual({x["fetch_failed"] for x in rows(self.ledger) if x["ticker"] == "SPY"}, {"false"})
+        calls["n"] = 1
+        self.assertEqual(self.run_to("2027-01-05", fetch=flaky), 0)
+        shy = [x for x in rows(self.ledger) if x["ticker"] == "SHY"]
+        self.assertEqual([x["fetch_failed"] for x in shy], ["true", "true", "false", "false"])
+        self.assertEqual(self.run_to("2027-01-05", fetch=flaky), 0)  # now complete: nothing appended
+        self.assertEqual(len(rows(self.ledger)), 4 * 2 + 2)
+
+    def test_still_failing_does_not_pile_up_rows(self):
+        none = lambda t, d, backfill=False: None
+        self.assertEqual(self.run_to("2027-01-04", fetch=none), 11)
+        self.assertEqual(self.run_to("2027-01-04", fetch=none), 11)
+        self.assertEqual(len(rows(self.ledger)), 4)
+
+    @unittest.skipIf(importlib.util.find_spec("pandas_market_calendars") is None, "pandas_market_calendars not installed")
+    def test_xnys_calendar_excludes_christmas_2026(self):
+        cal = sr.session_calendar(dt.date(2026, 12, 21), dt.date(2026, 12, 29), set())
+        self.assertNotIn(dt.date(2026, 12, 25), cal)
+        self.assertIn(dt.date(2026, 12, 24), cal)
+        self.assertIn(dt.date(2026, 12, 28), cal)
+
+    def test_injected_calendar_drives_sessions(self):
+        cal = [dt.date(2026, 12, 24), dt.date(2026, 12, 28)]
+        sr.run_sessions("2026-12-15", dt.date(2026, 12, 28), set(), fetch_ok, "h", self.ledger, cal=cal)
+        self.assertEqual(sorted({x["date"] for x in rows(self.ledger)}), ["2026-12-24", "2026-12-28"])
+
     def test_missing_sessions_pure(self):
         cal = sr.us_calendar(dt.date(2027, 1, 4), dt.date(2027, 1, 6), HOLIDAYS)
         done = {lane: {("2027-01-04", t) for t in spec["tickers"]} for lane, spec in sr.LANES.items()}

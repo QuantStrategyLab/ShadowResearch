@@ -6,7 +6,7 @@ Subcommands
             Writes t0-ledger.json ONCE (refuses to overwrite). The committed t0-ledger.json is frozen: never regenerate it.
   run       [--date YYYY-MM-DD] [--source yfinance|csv:<dir>] [--ledger-dir DIR]
             Backfill every missing session since T0 (flagged backfilled=true, point-in-time fields NA), then record --date (default today).
-            Idempotent per (date, ticker). Exit code 1 if any fetch failed or returned nothing (errors are also written to errors.log).
+            Idempotent per (date, ticker); rows with fetch_failed=true are re-fetched by the next run. Exit code 1 if any fetch failed or returned nothing (errors are also written to errors.log).
   record    Same as run for a single date, without backfill.
   tokenized-weekly / status / selftest   as before.
 Outputs (append-only CSV, normally on branch data/forward-lanes): ledger/daily_<lane>.csv, ledger/tokenized_weekly.csv, ledger/errors.log
@@ -41,6 +41,15 @@ def us_calendar(start, end, holidays):
         if d.weekday() < 5 and d.isoformat() not in holidays: out.append(d)
         d += dt.timedelta(days=1)
     return out
+
+
+def session_calendar(start, end, holidays):
+    """Real XNYS calendar when pandas_market_calendars is installed, else weekdays minus the holiday list in lanes.json."""
+    try:
+        import pandas_market_calendars as pmc
+    except ImportError:
+        return us_calendar(start, end, holidays)
+    return [d.date() for d in pmc.get_calendar("XNYS").valid_days(start_date=start.isoformat(), end_date=end.isoformat())]
 
 
 def init_t0(a, t0f=None):
@@ -91,6 +100,12 @@ def fetch_csv(dirpath):
 
 def read_done(path):
     if not os.path.exists(path): return set()
+    with open(path) as fh: return {(r["date"], r["ticker"]) for r in csv.DictReader(fh) if r.get("fetch_failed") != "true"}
+
+
+def read_seen(path):
+    """All (date, ticker) keys present, including failed-fetch rows (a retry must not append a second failed row)."""
+    if not os.path.exists(path): return set()
     with open(path) as fh: return {(r["date"], r["ticker"]) for r in csv.DictReader(fh)}
 
 
@@ -111,27 +126,30 @@ def write_session(day, fetch, t0h, ledger, backfilled):
     """Append the missing (date, ticker) rows of one session to every lane CSV. Returns the number of failed fetches."""
     failures = 0
     for lane, spec in LANES.items():
-        path = os.path.join(ledger, f"daily_{lane}.csv"); done = read_done(path); new = not os.path.exists(path)
-        cols = ["date", "ticker"] + spec["fields"] + ["backfilled", "t0_ledger_hash", "recorded_utc"]
+        path = os.path.join(ledger, f"daily_{lane}.csv"); done = read_done(path); seen = read_seen(path); new = not os.path.exists(path)
+        cols = ["date", "ticker"] + spec["fields"] + ["backfilled", "fetch_failed", "t0_ledger_hash", "recorded_utc"]
         with open(path, "a", newline="") as fh:
             w = csv.writer(fh)
             if new: w.writerow(cols)
             for t in spec["tickers"]:
                 if (day.isoformat(), t) in done: continue
                 try: row = fetch(t, day, backfilled)
-                except Exception as e: log_error(ledger, f"{day} {lane} {t} {type(e).__name__}"); row = None; failures += 1
+                except Exception as e: log_error(ledger, f"{day} {lane} {t} {type(e).__name__}"); row = None
                 else:
-                    if row is None: log_error(ledger, f"{day} {lane} {t} no data"); failures += 1
+                    if row is None: log_error(ledger, f"{day} {lane} {t} no data")
+                failed = row is None
+                failures += failed
+                if failed and (day.isoformat(), t) in seen: continue  # earlier failed row already on record; retry failed again
                 row = row or {}
                 vals = ["NA" if (backfilled and k in POINT_IN_TIME) else row.get(k, "NA") for k in spec["fields"]]
-                w.writerow([day.isoformat(), t] + vals + [str(backfilled).lower(), t0h, dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")])
+                w.writerow([day.isoformat(), t] + vals + [str(backfilled).lower(), str(failed).lower(), t0h, dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")])
     return failures
 
 
-def run_sessions(t0, today, holidays, fetch, t0h, ledger, backfill=True):
+def run_sessions(t0, today, holidays, fetch, t0h, ledger, backfill=True, cal=None):
     """Backfill missing sessions in [T0, today) then record today. Returns total failed fetches."""
     os.makedirs(ledger, exist_ok=True)
-    cal = us_calendar(dt.date.fromisoformat(t0), today, holidays)
+    cal = cal if cal is not None else us_calendar(dt.date.fromisoformat(t0), today, holidays)
     done = {lane: read_done(os.path.join(ledger, f"daily_{lane}.csv")) for lane in LANES}
     days = [d for d in missing_sessions(cal, done) if backfill or d == today]
     failures = 0
@@ -153,8 +171,9 @@ def load_ctx(a):
 
 def cmd_run(a):
     t0, day, holidays, fetch, t0h, ledger = load_ctx(a)
-    if day.isoformat() in holidays or day.weekday() >= 5: print("not a session:", day); return 0
-    failures = run_sessions(t0["t0"], day, holidays, fetch, t0h, ledger, backfill=(a.cmd == "run"))
+    cal = session_calendar(dt.date.fromisoformat(t0["t0"]), day, holidays)
+    if day not in cal: print("not a session:", day); return 0
+    failures = run_sessions(t0["t0"], day, holidays, fetch, t0h, ledger, backfill=(a.cmd == "run"), cal=cal)
     return 1 if failures else 0
 
 
@@ -174,7 +193,7 @@ def status(a):
     with open(T0F) as fh: t0 = json.load(fh)
     with open(a.lane_config) as fh: cfg = json.load(fh)
     ledger = getattr(a, "ledger_dir", None) or LEDGER; today = dt.date.today()
-    cal = us_calendar(dt.date.fromisoformat(t0["t0"]), today, set(cfg.get("us_market_holidays", [])))
+    cal = session_calendar(dt.date.fromisoformat(t0["t0"]), today, set(cfg.get("us_market_holidays", [])))
     for lane in LANES:
         have = {d for d, _ in read_done(os.path.join(ledger, f"daily_{lane}.csv"))}
         print(lane, f"sessions since T0={len(cal)}", f"recorded={len(have)}", f"completeness={len(have)/max(len(cal),1):.3f}", "(needs >= 0.98)")

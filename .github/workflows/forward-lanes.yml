@@ -46,8 +46,8 @@ jobs:
           python-version: "3.12"
       - name: Selftest
         run: python -I code/research/forward_lanes/shadow_record.py selftest
-      - name: Install yfinance
-        run: python -m pip install --no-cache-dir "yfinance>=0.2.50,<0.3"
+      - name: Install pinned dependencies
+        run: python -m pip install --no-cache-dir yfinance==1.8.0 pandas_market_calendars==5.7.2
       - name: Backfill and record
         run: python -I code/research/forward_lanes/shadow_record.py run --ledger-dir data-branch/ledger
       - name: Commit and push data branch
