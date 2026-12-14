@@ -1,0 +1,6 @@
+{
+  "ops_dispatch": [
+    "v2-s4-deploy.yml",
+    "v2-s4-genesis.yml"
+  ]
+}

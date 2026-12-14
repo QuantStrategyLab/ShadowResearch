@@ -1,0 +1,234 @@
+name: V2-S4 Deploy
+
+# Credential-free deploy workflow for the V2-S4 forward observation Cloud Run Job
+# and Cloud Scheduler. Uses GCP Workload Identity Federation inside the protected
+# `v2-s4-deploy` environment (Owner approval required). Never creates or overwrites
+# genesis.json.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: v2-s4-deploy
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Build and deploy V2-S4 Cloud Run Job
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: v2-s4-deploy
+    env:
+      DEPLOY_WIF_PROVIDER: ${{ vars.DEPLOY_WIF_PROVIDER }}
+      DEPLOY_SERVICE_ACCOUNT: ${{ vars.DEPLOY_SERVICE_ACCOUNT }}
+      V2_S4_GCP_PROJECT: ${{ vars.V2_S4_GCP_PROJECT }}
+      V2_S4_GCP_REGION: ${{ vars.V2_S4_GCP_REGION }}
+      V2_S4_AR_REPO: ${{ vars.V2_S4_AR_REPO }}
+      V2_S4_JOB_NAME: ${{ vars.V2_S4_JOB_NAME }}
+      V2_S4_SCHEDULER_NAME: ${{ vars.V2_S4_SCHEDULER_NAME }}
+      V2_S4_RUNTIME_SERVICE_ACCOUNT: ${{ vars.V2_S4_RUNTIME_SERVICE_ACCOUNT }}
+      V2_S4_SCHEDULER_SERVICE_ACCOUNT: ${{ vars.V2_S4_SCHEDULER_SERVICE_ACCOUNT }}
+      V2_S4_DATA_BUCKET: ${{ vars.V2_S4_DATA_BUCKET }}
+      V2_S4_HEAD_BUCKET: ${{ vars.V2_S4_HEAD_BUCKET }}
+      V2_S4_TIINGO_SECRET_NAME: ${{ vars.V2_S4_TIINGO_SECRET_NAME || 'tiingo-api-key' }}
+      EXPECTED_POLICY_DIGEST: ec700f85fdde8bd05b859a30d2e064a2f8f4aaab16a4cf0899e719b032794217
+      EXPECTED_CALENDAR_DIGEST: 37861829891ef0efcc0c8a0eaf7103569d38606518003677e4c6dcf2a77a5f98
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Validate deployment configuration
+        run: |
+          set -euo pipefail
+          for var in \
+            DEPLOY_WIF_PROVIDER \
+            DEPLOY_SERVICE_ACCOUNT \
+            V2_S4_GCP_PROJECT \
+            V2_S4_GCP_REGION \
+            V2_S4_AR_REPO \
+            V2_S4_JOB_NAME \
+            V2_S4_SCHEDULER_NAME \
+            V2_S4_RUNTIME_SERVICE_ACCOUNT \
+            V2_S4_DATA_BUCKET \
+            V2_S4_HEAD_BUCKET; do
+            if [ -z "${!var}" ]; then
+              echo "Missing required repository/environment variable: $var" >&2
+              exit 1
+            fi
+          done
+          if [ "$V2_S4_DATA_BUCKET" = "$V2_S4_HEAD_BUCKET" ]; then
+            echo "V2_S4_DATA_BUCKET and V2_S4_HEAD_BUCKET must be separate private buckets" >&2
+            exit 1
+          fi
+
+      - name: Authenticate to GCP via Workload Identity Federation
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3
+        with:
+          workload_identity_provider: ${{ vars.DEPLOY_WIF_PROVIDER }}
+          service_account: ${{ vars.DEPLOY_SERVICE_ACCOUNT }}
+
+      - name: Set up gcloud CLI
+        uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3.0.1
+
+      - name: Configure Artifact Registry Docker auth
+        run: |
+          set -euo pipefail
+          gcloud auth configure-docker "${V2_S4_GCP_REGION}-docker.pkg.dev" --quiet
+
+      - name: Build, push by digest, and verify in-image digests
+        id: build
+        run: |
+          set -euo pipefail
+          image_base="${V2_S4_GCP_REGION}-docker.pkg.dev/${V2_S4_GCP_PROJECT}/${V2_S4_AR_REPO}/${V2_S4_JOB_NAME}"
+          image_tag="${image_base}:${GITHUB_SHA}"
+          docker build --platform linux/amd64 -f deploy/cloudrun/v2-s4.Dockerfile -t "${image_tag}" .
+          docker push "${image_tag}"
+
+          repo_digest="$(docker inspect --format='{{index .RepoDigests 0}}' "${image_tag}")"
+          image_digest="${repo_digest##*@sha256:}"
+          if ! [[ "${image_digest}" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "Failed to resolve 64-hex image digest from RepoDigests" >&2
+            exit 1
+          fi
+          pinned_ref="${image_base}@sha256:${image_digest}"
+
+          digests_json="$(docker run --rm --network none --entrypoint python "${image_tag}" -c '
+          import json
+          from quant_platform_kit.risk.v2_policy import load_v2_policy
+          from shadow.v2_feeder import load_calendar_spec
+          from shadow.v2_observation import code_manifest_digest
+          spec = load_v2_policy()
+          spec.require_frozen()
+          cal = load_calendar_spec()
+          print(json.dumps({
+              "code": code_manifest_digest(),
+              "policy": spec.spec_digest,
+              "calendar": cal["spec_digest"],
+          }, sort_keys=True))
+          ')"
+
+          code_digest="$(python3 -c 'import json, sys; print(json.loads(sys.argv[1])["code"])' "${digests_json}")"
+          policy_digest="$(python3 -c 'import json, sys; print(json.loads(sys.argv[1])["policy"])' "${digests_json}")"
+          calendar_digest="$(python3 -c 'import json, sys; print(json.loads(sys.argv[1])["calendar"])' "${digests_json}")"
+
+          if [ "${policy_digest}" != "${EXPECTED_POLICY_DIGEST}" ]; then
+            echo "In-image policy digest mismatch: ${policy_digest}" >&2
+            exit 1
+          fi
+          if [ "${calendar_digest}" != "${EXPECTED_CALENDAR_DIGEST}" ]; then
+            echo "In-image calendar digest mismatch: ${calendar_digest}" >&2
+            exit 1
+          fi
+          if ! [[ "${code_digest}" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "Invalid in-image code_manifest_digest: ${code_digest}" >&2
+            exit 1
+          fi
+
+          {
+            echo "image_digest=${image_digest}"
+            echo "pinned_ref=${pinned_ref}"
+            echo "code_manifest_digest=${code_digest}"
+            echo "policy_digest=${policy_digest}"
+            echo "calendar_digest=${calendar_digest}"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Deploy Cloud Run Job pinned to image digest
+        env:
+          IMAGE_DIGEST: ${{ steps.build.outputs.image_digest }}
+          PINNED_REF: ${{ steps.build.outputs.pinned_ref }}
+        run: |
+          set -euo pipefail
+          gcloud run jobs deploy "${V2_S4_JOB_NAME}" \
+            --project="${V2_S4_GCP_PROJECT}" \
+            --region="${V2_S4_GCP_REGION}" \
+            --image="${PINNED_REF}" \
+            --tasks=1 \
+            --max-retries=0 \
+            --parallelism=1 \
+            --task-timeout=300s \
+            --cpu=1 \
+            --memory=512Mi \
+            --service-account="${V2_S4_RUNTIME_SERVICE_ACCOUNT}" \
+            --set-env-vars="V2_DATA_BUCKET=${V2_S4_DATA_BUCKET},V2_HEAD_BUCKET=${V2_S4_HEAD_BUCKET},V2_IMAGE_DIGEST=${IMAGE_DIGEST}" \
+            --set-secrets="TIINGO_API_KEY=${V2_S4_TIINGO_SECRET_NAME}:latest"
+
+          job_json="$(gcloud run jobs describe "${V2_S4_JOB_NAME}" \
+            --project="${V2_S4_GCP_PROJECT}" \
+            --region="${V2_S4_GCP_REGION}" \
+            --format=json)"
+          python3 - "${job_json}" "${PINNED_REF}" "${IMAGE_DIGEST}" <<'PY'
+          import json
+          import sys
+
+          job = json.loads(sys.argv[1])
+          expected_ref = sys.argv[2]
+          expected_digest = sys.argv[3]
+          tpl = job["spec"]["template"]["spec"]
+          inner = tpl["template"]["spec"]
+          container = inner["containers"][0]
+          env_map = {e["name"]: e.get("value") for e in container.get("env", [])}
+          assert tpl.get("taskCount") == 1, f"taskCount={tpl.get('taskCount')}"
+          assert tpl.get("parallelism") == 1, f"parallelism={tpl.get('parallelism')}"
+          assert inner.get("maxRetries") == 0, f"maxRetries={inner.get('maxRetries')}"
+          assert container.get("image") == expected_ref, f"image={container.get('image')}"
+          assert env_map.get("V2_IMAGE_DIGEST") == expected_digest, "V2_IMAGE_DIGEST mismatch"
+          print("Cloud Run Job readback verified.")
+          PY
+
+      - name: Create or update Cloud Scheduler job
+        run: |
+          set -euo pipefail
+          scheduler_sa="${V2_S4_SCHEDULER_SERVICE_ACCOUNT:-${V2_S4_RUNTIME_SERVICE_ACCOUNT}}"
+          run_uri="https://${V2_S4_GCP_REGION}-run.googleapis.com/apis/run.googleapis.com/v1/namespaces/${V2_S4_GCP_PROJECT}/jobs/${V2_S4_JOB_NAME}:run"
+          if gcloud scheduler jobs describe "${V2_S4_SCHEDULER_NAME}" \
+            --project="${V2_S4_GCP_PROJECT}" \
+            --location="${V2_S4_GCP_REGION}" >/dev/null 2>&1; then
+            gcloud scheduler jobs update http "${V2_S4_SCHEDULER_NAME}" \
+              --project="${V2_S4_GCP_PROJECT}" \
+              --location="${V2_S4_GCP_REGION}" \
+              --schedule="30 14,17 * * 1-5" \
+              --time-zone="America/New_York" \
+              --uri="${run_uri}" \
+              --http-method=POST \
+              --oauth-service-account-email="${scheduler_sa}" \
+              --oauth-token-scope="https://www.googleapis.com/auth/cloud-platform"
+          else
+            gcloud scheduler jobs create http "${V2_S4_SCHEDULER_NAME}" \
+              --project="${V2_S4_GCP_PROJECT}" \
+              --location="${V2_S4_GCP_REGION}" \
+              --schedule="30 14,17 * * 1-5" \
+              --time-zone="America/New_York" \
+              --uri="${run_uri}" \
+              --http-method=POST \
+              --oauth-service-account-email="${scheduler_sa}" \
+              --oauth-token-scope="https://www.googleapis.com/auth/cloud-platform"
+          fi
+
+      - name: Emit immutable deploy digests
+        env:
+          IMAGE_DIGEST: ${{ steps.build.outputs.image_digest }}
+          CODE_MANIFEST_DIGEST: ${{ steps.build.outputs.code_manifest_digest }}
+          POLICY_DIGEST: ${{ steps.build.outputs.policy_digest }}
+          CALENDAR_DIGEST: ${{ steps.build.outputs.calendar_digest }}
+        run: |
+          set -euo pipefail
+          echo "image_digest=sha256:${IMAGE_DIGEST}"
+          echo "v2_image_digest=${IMAGE_DIGEST}"
+          echo "code_manifest_digest=${CODE_MANIFEST_DIGEST}"
+          echo "policy_digest=${POLICY_DIGEST}"
+          echo "calendar_digest=${CALENDAR_DIGEST}"
+          {
+            echo "### V2-S4 Deploy Summary"
+            echo "- \`image_digest\`: \`sha256:${IMAGE_DIGEST}\`"
+            echo "- \`V2_IMAGE_DIGEST\`: \`${IMAGE_DIGEST}\`"
+            echo "- \`code_manifest_digest\`: \`${CODE_MANIFEST_DIGEST}\`"
+            echo "- \`policy_digest\`: \`${POLICY_DIGEST}\`"
+            echo "- \`calendar_digest\`: \`${CALENDAR_DIGEST}\`"
+            echo "- \`schedule\`: \`30 14,17 * * 1-5\` (\`America/New_York\`)"
+            echo "- \`genesis.json\`: untouched (never created or overwritten by deploy)"
+          } >> "${GITHUB_STEP_SUMMARY}"
