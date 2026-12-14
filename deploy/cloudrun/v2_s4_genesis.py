@@ -28,7 +28,7 @@ from quant_platform_kit.risk.benchmark_dca_and_regime import (
 from quant_platform_kit.risk.v2_policy import load_v2_policy
 
 from shadow.calendar_consumer import resolve_session
-from shadow.v2_feeder import load_calendar_spec
+from shadow.v2_feeder import _completed_month_end_sessions, load_calendar_spec
 from shadow.v2_lane import GENESIS_PREV
 from shadow.v2_observation import code_manifest_digest
 
@@ -38,7 +38,6 @@ _CONFIG_PATH = Path(__file__).resolve().parents[2] / "config/v2-s4-scheduler.jso
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _BUCKET_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{1,220}[a-z0-9]$")
 _MAX_TIINGO_BYTES = 4 * 1024 * 1024
-_WARMUP_CALENDAR_DAYS = 1100
 
 
 def load_scheduler_config(path: Path = _CONFIG_PATH) -> dict:
@@ -203,42 +202,82 @@ def fetch_tiingo_spy_raw(
     return body
 
 
+def expected_calendar_sessions(calendar: Mapping, *, as_of_date: str) -> tuple[list[str], list[str]]:
+    """Return ``(all_xnys_sessions, completed_xnys_month_ends)`` from calendar coverage start through ``as_of_date``."""
+    rules = calendar.get("rules") if isinstance(calendar, Mapping) else None
+    cov_start_raw = str((rules or {}).get("coverage_start_date") or "")
+    if not cov_start_raw:
+        raise ValueError("calendar spec missing rules.coverage_start_date")
+    cov_start = date.fromisoformat(cov_start_raw)
+    end_day = date.fromisoformat(as_of_date)
+    if end_day < cov_start:
+        raise ValueError(f"as_of_date {as_of_date!r} precedes calendar coverage start {cov_start_raw!r}")
+    sessions: list[str] = []
+    cursor = cov_start
+    while cursor <= end_day:
+        day_str = cursor.isoformat()
+        info = resolve_session("XNYS", day_str, spec=calendar)
+        if info["session_state"] == "unknown":
+            raise ValueError(f"calendar coverage missing at {day_str!r}")
+        if info["is_trading_day"] and not info["blocks_eligibility"]:
+            sessions.append(day_str)
+        cursor += timedelta(days=1)
+    month_ends = list(_completed_month_end_sessions(as_of_date, calendar))
+    return sessions, month_ends
+
+
 def cross_check_prior_regime(
     *,
     series: Sequence[tuple[str, float]],
+    calendar: Mapping,
+    as_of_date: str,
     requested_risk_on: bool,
     sma_window: int = 200,
     hysteresis_band: float = 0.02,
 ) -> dict:
-    """Advance frozen QPK hysteresis ONLY at completed month-ends (matching merged #49)."""
+    """Advance frozen QPK hysteresis ONLY at pinned XNYS month-ends; refuse any missing session."""
     if type(requested_risk_on) is not bool:
         raise ValueError("requested_risk_on must be a bool")
-    if len(series) < sma_window:
-        raise ValueError(f"insufficient SPY history: got {len(series)}, need >= {sma_window}")
-    dates = [d for d, _ in series]
-    closes = [float(px) for _, px in series]
-    # Month-end indices (1-based slice lengths): last bar of each calendar month in the series.
-    month_end_lengths = [
-        idx + 1
-        for idx in range(sma_window - 1, len(dates))
-        if idx == len(dates) - 1 or dates[idx][:7] != dates[idx + 1][:7]
-    ]
-    if not month_end_lengths:
-        raise ValueError("no completed month-end observations available for hysteresis check")
+    all_sessions, completed_month_ends = expected_calendar_sessions(calendar, as_of_date=as_of_date)
+    if not completed_month_ends or completed_month_ends[-1] != as_of_date:
+        raise ValueError(f"as_of_date {as_of_date!r} is not a completed XNYS month-end session")
+    session_index = {d: i for i, d in enumerate(all_sessions)}
+    evaluable_month_ends = [me for me in completed_month_ends if session_index.get(me, -1) + 1 >= sma_window]
+    if not evaluable_month_ends:
+        raise ValueError(f"insufficient XNYS calendar history before {as_of_date!r} for SMA{sma_window}")
+
+    by_date: dict[str, float] = {}
+    for raw_day, raw_px in series:
+        if raw_day in by_date:
+            raise ValueError(f"duplicate SPY observation for {raw_day!r}")
+        by_date[raw_day] = float(raw_px)
+
+    first_me_idx = session_index[evaluable_month_ends[0]]
+    window_start_idx = first_me_idx - sma_window + 1
+    required_sessions = all_sessions[window_start_idx:]
+    month_end_set = set(evaluable_month_ends)
+    for req_day in required_sessions:
+        if req_day not in by_date:
+            kind = "XNYS month-end session" if req_day in month_end_set else "required XNYS session"
+            raise ValueError(f"missing {kind} {req_day!r} in Tiingo SPY series")
+
+    ordered_closes = [by_date[d] for d in required_sessions]
+    req_index = {d: i for i, d in enumerate(required_sessions)}
+    month_end_lengths = [req_index[me] + 1 for me in evaluable_month_ends]
 
     cfg = SmaHysteresisRegimeConfig(sma_window=sma_window, hysteresis_band=hysteresis_band)
     final_decisions = {}
     for seed in (True, False):
         state = seed
         last_decision = None
-        for length in month_end_lengths:
+        for me_day, length in zip(evaluable_month_ends, month_end_lengths, strict=True):
             decision = evaluate_sma_hysteresis_regime(
-                closes=closes[:length],
+                closes=ordered_closes[:length],
                 prior_risk_on=state,
                 config=cfg,
             )
             if not decision.is_valid:
-                raise ValueError(f"invalid regime decision at month-end {dates[length - 1]}: {decision.reason_code}")
+                raise ValueError(f"invalid regime decision at month-end {me_day}: {decision.reason_code}")
             state = decision.risk_on
             last_decision = decision
         final_decisions[seed] = last_decision
@@ -247,13 +286,13 @@ def cross_check_prior_regime(
     if dec_true.risk_on != dec_false.risk_on:
         raise ValueError(
             "prior_regime_risk_on did not converge across month-end hysteresis seeds "
-            f"(as_of={dates[-1]}, close={dec_true.last_close:.2f}, sma={dec_true.sma_value:.2f})"
+            f"(as_of={as_of_date}, close={dec_true.last_close:.2f}, sma={dec_true.sma_value:.2f})"
         )
     computed = dec_true.risk_on
     summary = {
-        "as_of_month_end": dates[-1],
-        "month_ends_evaluated": len(month_end_lengths),
-        "observations": len(closes),
+        "as_of_month_end": as_of_date,
+        "month_ends_evaluated": len(evaluable_month_ends),
+        "observations": len(ordered_closes),
         "computed_risk_on": computed,
         "requested_risk_on": requested_risk_on,
         "last_close": round(float(dec_true.last_close), 4),
@@ -266,7 +305,7 @@ def cross_check_prior_regime(
         raise ValueError(
             f"prior_regime_risk_on mismatch: requested={requested_risk_on} "
             f"but month-end QPK SMA{sma_window}±{hysteresis_band:.0%} computed {computed} "
-            f"(as_of={dates[-1]}, close={summary['last_close']}, sma={summary['sma_value']})"
+            f"(as_of={as_of_date}, close={summary['last_close']}, sma={summary['sma_value']})"
         )
     return summary
 
@@ -384,15 +423,17 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     validate_genesis_start(args.start, calendar)
     prior_month_end = resolve_last_completed_month_end(args.start, calendar)
-    warmup_start = (date.fromisoformat(prior_month_end) - timedelta(days=_WARMUP_CALENDAR_DAYS)).isoformat()
+    coverage_start = str(calendar["rules"]["coverage_start_date"])
     tiingo_raw = fetch_tiingo_spy_raw(
-        start_date=warmup_start,
+        start_date=coverage_start,
         end_date=prior_month_end,
         api_key=os.environ.get("TIINGO_API_KEY", ""),
     )
     series = parse_tiingo_spy_adj_closes(tiingo_raw, as_of_date=prior_month_end)
     regime_check = cross_check_prior_regime(
         series=series,
+        calendar=calendar,
+        as_of_date=prior_month_end,
         requested_risk_on=requested_risk_on,
         sma_window=spec.policy.sma_window,
         hysteresis_band=spec.policy.hysteresis_band,

@@ -51,16 +51,6 @@ class _FakeHTTPSConnection:
         pass
 
 
-def _weekday_dates(start_day: date, count: int) -> list[str]:
-    out: list[str] = []
-    cur = start_day
-    while len(out) < count:
-        if cur.weekday() < 5:
-            out.append(cur.isoformat())
-        cur += timedelta(days=1)
-    return out
-
-
 class V2S4GenesisTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -113,27 +103,45 @@ class V2S4GenesisTests(unittest.TestCase):
         self.assertEqual(gen.resolve_last_completed_month_end("2026-12-15", self.calendar), "2026-11-30")
 
     def test_cross_check_prior_regime_advances_only_at_month_ends_and_ignores_intramonth_breach(self):
-        # Construct weekday dates spanning 2025-09 through 2026-11-30 (~325 trading days).
-        all_days = [d for d in _weekday_dates(date(2025, 9, 1), 340) if d <= "2026-11-30"]
+        from quant_platform_kit.risk.benchmark_dca_and_regime import (
+            SmaHysteresisRegimeConfig,
+            evaluate_sma_hysteresis_regime,
+        )
+
+        all_days, _ = gen.expected_calendar_sessions(self.calendar, as_of_date="2026-11-30")
         self.assertEqual(all_days[-1], "2026-11-30")
         nov_indices = [i for i, d in enumerate(all_days) if d.startswith("2026-11")]
-        self.assertGreaterEqual(len(nov_indices), 15)
+        self.assertGreaterEqual(len(nov_indices), 18)
 
-        # Ramp upward cleanly through 2026-10-30 so October month-end closes > +2% above SMA200 (risk_on = True).
-        prices = [500.0 + i * 0.9 for i in range(len(all_days))]
-        # Intra-month breach in mid-November: drop sharply (> -10% below SMA200), then recover inside +/-2% band by 2026-11-30!
-        # A daily hysteresis walk would flip to False mid-November and stay False at 2026-11-30;
-        # the frozen month-end-only rule (#49) MUST keep True because the breach recovered before 2026-11-30!
-        mid_nov = nov_indices[len(nov_indices) // 2]
-        for k in range(mid_nov - 2, mid_nov + 2):
-            prices[k] = 550.0  # >10% below ~690 SMA200
-        # Final bar 2026-11-30 recovers right near SMA200 (inside +/-2% hysteresis band).
-        sma_before_last = sum(prices[-200:-1]) / 199.0
-        prices[-1] = round(sma_before_last * 1.002, 4)
+        # Ramp upward cleanly through 2026-10-30 so October month-end closes > +2% above SMA200 (locks risk_on=True).
+        prices: list[float] = []
+        for idx, day in enumerate(all_days):
+            if day <= "2026-10-30":
+                prices.append(500.0 + idx * 0.6)
+            else:
+                # Hold strictly inside the +/-2% hysteresis band on every November session after October month-end,
+                # except a single sharp intra-month breach on the 8th November session (below -2% band).
+                sma_now = sum(prices[-199:]) / 199.0
+                if idx == nov_indices[7]:
+                    prices.append(round(sma_now * 0.94, 4))  # >6% below SMA200 -> daily variant flips False!
+                else:
+                    prices.append(round(sma_now * 1.002, 4))  # strictly inside +/-2% band through 2026-11-30!
 
+        # Prove that a daily-update algorithm actually flips to False on this exact series and stays False at 2026-11-30!
+        cfg = SmaHysteresisRegimeConfig(sma_window=200, hysteresis_band=0.02)
+        daily_state = True
+        for length in range(200, len(prices) + 1):
+            daily_state = evaluate_sma_hysteresis_regime(
+                closes=prices[:length], prior_risk_on=daily_state, config=cfg
+            ).risk_on
+        self.assertIs(daily_state, False, "fixture must cause daily-update variant to flip False by 2026-11-30")
+
+        # Month-end-only algorithm ignores the intra-November breach and keeps True at 2026-11-30.
         series = list(zip(all_days, prices, strict=True))
         summary = gen.cross_check_prior_regime(
             series=series,
+            calendar=self.calendar,
+            as_of_date="2026-11-30",
             requested_risk_on=True,
             sma_window=200,
             hysteresis_band=0.02,
@@ -145,17 +153,46 @@ class V2S4GenesisTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "prior_regime_risk_on mismatch"):
             gen.cross_check_prior_regime(
                 series=series,
+                calendar=self.calendar,
+                as_of_date="2026-11-30",
                 requested_risk_on=False,
+                sma_window=200,
+                hysteresis_band=0.02,
+            )
+
+        # Missing an XNYS month-end session (2026-10-30) MUST refuse genesis rather than shifting month-end to 10-29!
+        missing_month_end = [(d, px) for d, px in series if d != "2026-10-30"]
+        with self.assertRaisesRegex(ValueError, "missing XNYS month-end session '2026-10-30'"):
+            gen.cross_check_prior_regime(
+                series=missing_month_end,
+                calendar=self.calendar,
+                as_of_date="2026-11-30",
+                requested_risk_on=True,
+                sma_window=200,
+                hysteresis_band=0.02,
+            )
+
+        # Missing any interior XNYS session needed for the SMA window MUST also refuse genesis!
+        missing_interior = [(d, px) for d, px in series if d != "2026-06-15"]
+        with self.assertRaisesRegex(ValueError, "missing required XNYS session '2026-06-15'"):
+            gen.cross_check_prior_regime(
+                series=missing_interior,
+                calendar=self.calendar,
+                as_of_date="2026-11-30",
+                requested_risk_on=True,
                 sma_window=200,
                 hysteresis_band=0.02,
             )
 
         # Conversely, a breach that persists THROUGH month-end 2026-11-30 flips risk_on to False.
         bear_prices = list(prices)
+        sma_before_last = sum(bear_prices[-200:-1]) / 199.0
         bear_prices[-1] = round(sma_before_last * 0.90, 4)
         bear_series = list(zip(all_days, bear_prices, strict=True))
         bear_summary = gen.cross_check_prior_regime(
             series=bear_series,
+            calendar=self.calendar,
+            as_of_date="2026-11-30",
             requested_risk_on=False,
             sma_window=200,
             hysteresis_band=0.02,
@@ -167,6 +204,8 @@ class V2S4GenesisTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "did not converge"):
             gen.cross_check_prior_regime(
                 series=flat_series,
+                calendar=self.calendar,
+                as_of_date="2026-11-30",
                 requested_risk_on=True,
                 sma_window=200,
                 hysteresis_band=0.02,
