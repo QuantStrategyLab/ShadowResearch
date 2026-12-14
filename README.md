@@ -38,7 +38,7 @@ B0 = USD 50,000 (a record, not real money); H = 0.
 
 ## V2 forward observations
 
-The isolated [V2-S4 job](docs/v2-lane-feeder.md#scheduled-forward-observations) counts 250 verified XNYS observations. Missed sessions extend the window without backfill. Its data and trusted heads live in two dedicated private buckets. CLK-01 uses its own scheduler and ledger.
+The isolated [V2-S4 job](docs/v2-lane-feeder.md#scheduled-forward-observations) is implemented as a separate 250-session observation job. As of 2026-12-14 it is not deployed or started; activation requires the month-end prior fix and explicit Owner approval. Missed sessions extend the window without backfill. Its data and trusted heads live in two dedicated private buckets. CLK-01 uses its own scheduler and ledger.
 
 ## Local verification
 

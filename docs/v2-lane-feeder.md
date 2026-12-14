@@ -131,6 +131,8 @@ and sorted.
 
 ## Scheduled forward observations
 
+**Status and start gate.** The job is not deployed and its clock has not started. Do not deploy or create genesis until the month-end prior fix is merged, live and replay consistency is verified, the frozen identity is confirmed, and the Owner gives explicit start authorization.
+
 Build `deploy/cloudrun/v2-s4.Dockerfile` from the repository root. Run a
 single-task job with retries disabled on `30 14,17 * * 1-5` in
 `America/New_York`. The independent `config/v2-s4-scheduler.json` selects
@@ -180,9 +182,10 @@ archive stops the run. Preserve all objects for owner review.
 An expired deadline or a prior session without a committed head reserves
 that date's `<YYYY-MM-DD>.json` in the head bucket with `status=failed`.
 An uncommitted ZIP stays uncounted. Failure records never replace the last
-trusted head or supply a regime. The next on-time run continues from the
-last verified observation (or genesis), extending the window by each missed
-session. Never backfill. Failure logs include `session_date`, `stage` and
+trusted head or supply a regime. The next on-time run resumes from the last trusted head. The hysteresis prior
+advances only with a valid month-end decision, not with daily observations.
+Missed sessions extend the window and are never backfilled or counted; replay
+applies the same month-end rule. Failure logs include `session_date`, `stage` and
 a sanitized `reason` code. A gap can extend beyond the pinned calendar's
 coverage. Stop for owner review if the calendar cannot resolve a session.
 
