@@ -2055,5 +2055,118 @@ class CliTests(_FeederTestBase):
                 self.assert_no_lane_writes()
 
 
+class MonthEndPriorTests(_FeederTestBase):
+    """The trend prior is the last month-end decision, never a daily record."""
+
+    GENESIS_DAY = "2026-04-30"
+    MID_DAY = "2026-05-15"
+    MONTH_END = "2026-05-29"
+    FLAT = 100.0
+
+    def _payloads(self, overrides: dict[str, float]) -> dict[str, bytes]:
+        rows = json.loads(self.payloads["SPY"].decode("utf-8"))
+        for row in rows:
+            day = str(row["date"])[:10]
+            price = overrides.get(day, self.FLAT) if day <= self.MONTH_END else self.FLAT
+            row["close"] = row["adjClose"] = price
+        updated = dict(self.payloads)
+        updated["SPY"] = json.dumps(rows, separators=(",", ":")).encode("utf-8")
+        return updated
+
+    def _run(self, prior: bool, mid: float, month_end: float) -> tuple[list[bool], dict]:
+        payloads = self._payloads({self.MID_DAY: mid, self.MONTH_END: month_end})
+        results = []
+        for index, day in enumerate((self.GENESIS_DAY, self.MID_DAY, self.MONTH_END)):
+            results.append(
+                append_v2_lane_record(
+                    lane_dir=self.lane_dir,
+                    signal_date=day,
+                    spec=self.spec,
+                    payloads=payloads,
+                    calendar_spec=self.calendar,
+                    prior_regime_risk_on=prior if index == 0 else None,
+                )
+            )
+        replay = replay_v2_lane(self.lane_dir, spec=self.spec, calendar_spec=self.calendar)
+        self.assertTrue(replay["bit_for_bit_match"])
+        return [r["envelope"]["regime"]["risk_on"] for r in results], payloads
+
+    def _qpk_expected(self, payloads: dict[str, bytes], prior: bool, day: str) -> bool:
+        from quant_platform_kit.risk.benchmark_dca_and_regime import (
+            SmaHysteresisRegimeConfig,
+            evaluate_sma_hysteresis_regime,
+        )
+
+        inputs = build_v2_feeder_inputs(
+            signal_date=day, spec=self.spec, payloads=payloads, calendar_spec=self.calendar
+        )
+        regime = self.spec.policy
+        return evaluate_sma_hysteresis_regime(
+            closes=inputs.spy_daily_closes,
+            prior_risk_on=prior,
+            config=SmaHysteresisRegimeConfig(
+                sma_window=regime.sma_window, hysteresis_band=regime.hysteresis_band
+            ),
+        ).risk_on
+
+    def test_intramonth_break_then_back_inside_stays_on(self) -> None:
+        risk_on, payloads = self._run(True, mid=90.0, month_end=100.0)
+        self.assertEqual(risk_on, [True, False, True])
+        self.assertTrue(self._qpk_expected(payloads, True, self.MONTH_END))
+
+    def test_intramonth_upper_break_then_back_inside_stays_off(self) -> None:
+        risk_on, payloads = self._run(False, mid=110.0, month_end=100.0)
+        self.assertEqual(risk_on, [False, True, False])
+        self.assertFalse(self._qpk_expected(payloads, False, self.MONTH_END))
+
+    def test_month_end_crossing_switches(self) -> None:
+        for prior, mid, month_end in ((True, 100.0, 90.0), (False, 100.0, 110.0)):
+            with self.subTest(prior=prior), tempfile.TemporaryDirectory() as tmp:
+                self.lane_dir = Path(tmp) / "lane"
+                risk_on, payloads = self._run(prior, mid, month_end)
+                self.assertEqual(risk_on[-1], not prior)
+                self.assertEqual(
+                    risk_on[-1], self._qpk_expected(payloads, prior, self.MONTH_END)
+                )
+
+    def _first_manifest_fault(self, fault: str) -> None:
+        payloads = self._payloads({})
+        append_v2_lane_record(
+            lane_dir=self.lane_dir, signal_date=self.GENESIS_DAY, spec=self.spec,
+            payloads=payloads, calendar_spec=self.calendar, prior_regime_risk_on=True,
+        )
+        manifest = self.lane_dir / "archive" / self.GENESIS_DAY / "manifest.json"
+        if fault == "missing":
+            manifest.unlink()
+        else:
+            real = self.root / "real-manifest.json"
+            manifest.rename(real)
+            manifest.symlink_to(real)
+        for call in (dry_run_v2_feeder, append_v2_lane_record):
+            with self.subTest(call=call.__name__, fault=fault):
+                with self.assertRaisesRegex(
+                    V2FeederError, f"archive_manifest_missing:{self.GENESIS_DAY}"
+                ):
+                    call(
+                        lane_dir=self.lane_dir, signal_date=self.MID_DAY, spec=self.spec,
+                        payloads=payloads, calendar_spec=self.calendar,
+                    )
+
+    def test_missing_first_manifest_is_rejected_on_live_path(self) -> None:
+        self._first_manifest_fault("missing")
+
+    def test_symlinked_first_manifest_is_rejected_on_live_path(self) -> None:
+        self._first_manifest_fault("symlink")
+
+    def test_replay_rejects_daily_state_as_prior(self) -> None:
+        self._run(True, mid=90.0, month_end=100.0)
+        manifest_path = self.lane_dir / "archive" / self.MONTH_END / "manifest.json"
+        manifest = _read_json(manifest_path)
+        manifest["prior_regime_risk_on"] = False
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        with self.assertRaises(V2FeederError):
+            replay_v2_lane(self.lane_dir, spec=self.spec, calendar_spec=self.calendar)
+
+
 if __name__ == "__main__":
     unittest.main()
