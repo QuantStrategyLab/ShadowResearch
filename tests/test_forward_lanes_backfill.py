@@ -101,7 +101,9 @@ class BackfillTest(unittest.TestCase):
         self.assertEqual(len(rows(self.ledger)), 4 * 2 + 2)
 
     def test_still_failing_does_not_pile_up_rows(self):
-        none = lambda t, d, backfill=False: None
+        def none(t, d, backfill=False):
+            return None
+
         self.assertEqual(self.run_to("2027-01-04", fetch=none), 11)
         self.assertEqual(self.run_to("2027-01-04", fetch=none), 11)
         self.assertEqual(len(rows(self.ledger)), 4)

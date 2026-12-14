@@ -11,7 +11,13 @@ Subcommands
   tokenized-weekly / status / selftest   as before.
 Outputs (append-only CSV, normally on branch data/forward-lanes): ledger/daily_<lane>.csv, ledger/tokenized_weekly.csv, ledger/errors.log
 """
-import argparse, csv, hashlib, json, os, sys, datetime as dt
+import argparse
+import csv
+import hashlib
+import json
+import os
+import sys
+import datetime as dt
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 T0F = os.path.join(HERE, "t0-ledger.json")
@@ -201,13 +207,15 @@ def status(a):
 
 
 def selftest():
-    import tempfile, types
+    import tempfile
+    import types
     tmp = tempfile.mkdtemp(); t0f = os.path.join(tmp, "t0.json"); ledger = os.path.join(tmp, "ledger")
     cfgp = os.path.join(tmp, "lanes.json"); json.dump(dict(us_market_holidays=["2027-01-01"], tokenized=dict(tokens=[dict(token="TEST", underlying="TST")])), open(cfgp, "w"))
     init_t0(types.SimpleNamespace(lane_config=cfgp, code_hash="selftest", snapshot_hash="0" * 64, t0="2027-01-04"), t0f)
     try: init_t0(types.SimpleNamespace(lane_config=cfgp, code_hash="x", snapshot_hash="x", t0="2027-01-04"), t0f); raise SystemExit("overwrite allowed: FAIL")
     except SystemExit as e: assert "cannot be changed" in str(e)
-    fake = lambda t, d, backfill=False: dict(close=100.0, volume=1.0, dividend_ex_amount=0.0, nav=100.1, premium_discount_pct=-0.1, expense_ratio=0.0085, bid_ask_spread_proxy_close=0.02, btc_spot_ref=1.0, weekend_btc_move_vs_next_open_gap=0.0)
+    def fake(t, d, backfill=False):
+        return dict(close=100.0, volume=1.0, dividend_ex_amount=0.0, nav=100.1, premium_discount_pct=-0.1, expense_ratio=0.0085, bid_ask_spread_proxy_close=0.02, btc_spot_ref=1.0, weekend_btc_move_vs_next_open_gap=0.0)
     day = dt.date(2027, 1, 5)
     for _ in range(2): assert run_sessions("2027-01-04", day, {"2027-01-01"}, fake, "h", ledger) == 0
     with open(os.path.join(ledger, "daily_dbmf10.csv")) as fh: rows = list(csv.DictReader(fh))
