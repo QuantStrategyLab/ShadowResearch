@@ -1,22 +1,33 @@
 name: V2-S4 Genesis
 
 # One-time create-only genesis.json writer for V2-S4 forward observation.
-# Runs in the protected `v2-s4-deploy` environment (Owner approval required),
-# verifies frozen policy/calendar digests and cross-checks prior_regime_risk_on
-# from Tiingo SPY adjClose using frozen QPK evaluate_sma_hysteresis_regime,
-# then writes genesis.json with GCS ifGenerationMatch=0 (never overwrites).
+# Runs in the protected `v2-s4-deploy` environment (Owner approval required) under
+# a dedicated genesis service account (create-only on the head bucket + Tiingo
+# secret access). Requires explicit `start`, `prior_regime_risk_on`, `image_digest`,
+# and `image_code_digest` inputs; independently recomputes code_manifest_digest
+# from the reviewed source tree at merged main and requires exact equality before
+# writing genesis.json with GCS ifGenerationMatch=0.
 on:
   workflow_dispatch:
     inputs:
       start:
-        description: "First XNYS observation session date (YYYY-MM-DD); falls back to vars.V2_S4_GENESIS_START when dispatched via ops run"
-        required: false
-        default: ""
+        description: "Explicit next scheduled XNYS session date (YYYY-MM-DD, America/New_York)"
+        required: true
         type: string
       prior_regime_risk_on:
-        description: "Prior-session regime risk_on ('true' or 'false'); falls back to vars.V2_S4_PRIOR_REGIME_RISK_ON when dispatched via ops run"
-        required: false
-        default: ""
+        description: "Prior completed month-end regime risk_on ('true' or 'false')"
+        required: true
+        type: choice
+        options:
+          - "true"
+          - "false"
+      image_digest:
+        description: "64-hex deployed Cloud Run image digest (without sha256: prefix) from V2-S4 Deploy"
+        required: true
+        type: string
+      image_code_digest:
+        description: "64-hex in-image code_manifest_digest printed by V2-S4 Deploy"
+        required: true
         type: string
 
 permissions:
@@ -36,15 +47,15 @@ jobs:
     environment: v2-s4-deploy
     env:
       DEPLOY_WIF_PROVIDER: ${{ vars.DEPLOY_WIF_PROVIDER }}
-      DEPLOY_SERVICE_ACCOUNT: ${{ vars.DEPLOY_SERVICE_ACCOUNT }}
+      V2_S4_GENESIS_SERVICE_ACCOUNT: ${{ vars.V2_S4_GENESIS_SERVICE_ACCOUNT }}
       V2_S4_GCP_PROJECT: ${{ vars.V2_S4_GCP_PROJECT }}
-      V2_S4_GCP_REGION: ${{ vars.V2_S4_GCP_REGION }}
-      V2_S4_JOB_NAME: ${{ vars.V2_S4_JOB_NAME }}
       V2_S4_DATA_BUCKET: ${{ vars.V2_S4_DATA_BUCKET }}
       V2_S4_HEAD_BUCKET: ${{ vars.V2_S4_HEAD_BUCKET }}
       V2_S4_TIINGO_SECRET_NAME: ${{ vars.V2_S4_TIINGO_SECRET_NAME || 'tiingo-api-key' }}
-      GENESIS_START: ${{ inputs.start || vars.V2_S4_GENESIS_START }}
-      GENESIS_PRIOR_REGIME: ${{ inputs.prior_regime_risk_on || vars.V2_S4_PRIOR_REGIME_RISK_ON }}
+      GENESIS_START: ${{ inputs.start }}
+      GENESIS_PRIOR_REGIME: ${{ inputs.prior_regime_risk_on }}
+      IMAGE_DIGEST: ${{ inputs.image_digest }}
+      IMAGE_CODE_DIGEST: ${{ inputs.image_code_digest }}
       EXPECTED_POLICY_DIGEST: ec700f85fdde8bd05b859a30d2e064a2f8f4aaab16a4cf0899e719b032794217
       EXPECTED_CALENDAR_DIGEST: 37861829891ef0efcc0c8a0eaf7103569d38606518003677e4c6dcf2a77a5f98
     steps:
@@ -57,14 +68,14 @@ jobs:
           set -euo pipefail
           for var in \
             DEPLOY_WIF_PROVIDER \
-            DEPLOY_SERVICE_ACCOUNT \
+            V2_S4_GENESIS_SERVICE_ACCOUNT \
             V2_S4_GCP_PROJECT \
-            V2_S4_GCP_REGION \
-            V2_S4_JOB_NAME \
             V2_S4_DATA_BUCKET \
             V2_S4_HEAD_BUCKET \
             GENESIS_START \
-            GENESIS_PRIOR_REGIME; do
+            GENESIS_PRIOR_REGIME \
+            IMAGE_DIGEST \
+            IMAGE_CODE_DIGEST; do
             if [ -z "${!var}" ]; then
               echo "Missing required input or variable: $var" >&2
               exit 1
@@ -78,89 +89,42 @@ jobs:
             echo "prior_regime_risk_on must be 'true' or 'false'" >&2
             exit 1
           fi
-
-      - name: Authenticate to GCP via Workload Identity Federation
-        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3
-        with:
-          workload_identity_provider: ${{ vars.DEPLOY_WIF_PROVIDER }}
-          service_account: ${{ vars.DEPLOY_SERVICE_ACCOUNT }}
-
-      - name: Set up gcloud CLI
-        uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3.0.1
-
-      - name: Read deployed Cloud Run Job digest and compute in-image code_manifest_digest
-        id: deployed
-        run: |
-          set -euo pipefail
-          job_json="$(gcloud run jobs describe "${V2_S4_JOB_NAME}" \
-            --project="${V2_S4_GCP_PROJECT}" \
-            --region="${V2_S4_GCP_REGION}" \
-            --format=json)"
-          parsed="$(python3 - "${job_json}" <<'PY'
-          import json
-          import re
-          import sys
-
-          job = json.loads(sys.argv[1])
-          container = job["spec"]["template"]["spec"]["template"]["spec"]["containers"][0]
-          image_ref = container["image"]
-          if "@sha256:" not in image_ref:
-              raise SystemExit("Deployed Cloud Run Job image is not pinned by sha256 digest")
-          image_digest = image_ref.rsplit("@sha256:", 1)[1]
-          if not re.fullmatch(r"[0-9a-f]{64}", image_digest):
-              raise SystemExit("Invalid deployed image digest")
-          env_map = {e["name"]: e.get("value") for e in container.get("env", [])}
-          if env_map.get("V2_IMAGE_DIGEST") != image_digest:
-              raise SystemExit("Deployed job V2_IMAGE_DIGEST env var does not match pinned image digest")
-          print(json.dumps({"image_ref": image_ref, "image_digest": image_digest}))
-          PY
-          )"
-          image_ref="$(python3 -c 'import json, sys; print(json.loads(sys.argv[1])["image_ref"])' "${parsed}")"
-          image_digest="$(python3 -c 'import json, sys; print(json.loads(sys.argv[1])["image_digest"])' "${parsed}")"
-
-          gcloud auth configure-docker "${V2_S4_GCP_REGION}-docker.pkg.dev" --quiet
-          docker pull "${image_ref}"
-          in_image_json="$(docker run --rm --network none --entrypoint python "${image_ref}" -c '
-          import json
-          from quant_platform_kit.risk.v2_policy import load_v2_policy
-          from shadow.v2_feeder import load_calendar_spec
-          from shadow.v2_observation import code_manifest_digest
-          spec = load_v2_policy()
-          spec.require_frozen()
-          cal = load_calendar_spec()
-          print(json.dumps({
-              "code": code_manifest_digest(),
-              "policy": spec.spec_digest,
-              "calendar": cal["spec_digest"],
-          }, sort_keys=True))
-          ')"
-          code_digest="$(python3 -c 'import json, sys; print(json.loads(sys.argv[1])["code"])' "${in_image_json}")"
-          policy_digest="$(python3 -c 'import json, sys; print(json.loads(sys.argv[1])["policy"])' "${in_image_json}")"
-          calendar_digest="$(python3 -c 'import json, sys; print(json.loads(sys.argv[1])["calendar"])' "${in_image_json}")"
-          if [ "${policy_digest}" != "${EXPECTED_POLICY_DIGEST}" ]; then
-            echo "Deployed image policy digest mismatch: ${policy_digest}" >&2
+          if ! [[ "$IMAGE_DIGEST" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "image_digest must be a 64-char lowercase hex SHA-256" >&2
             exit 1
           fi
-          if [ "${calendar_digest}" != "${EXPECTED_CALENDAR_DIGEST}" ]; then
-            echo "Deployed image calendar digest mismatch: ${calendar_digest}" >&2
+          if ! [[ "$IMAGE_CODE_DIGEST" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "image_code_digest must be a 64-char lowercase hex SHA-256" >&2
             exit 1
           fi
-          {
-            echo "image_digest=${image_digest}"
-            echo "code_manifest_digest=${code_digest}"
-          } >> "${GITHUB_OUTPUT}"
 
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
 
-      - name: Install package for digest and QPK regime verification
+      - name: Install reviewed source tree with pinned dependencies
         run: python -m pip install --no-cache-dir -e .
 
-      - name: Cross-check Tiingo SPY regime and write genesis.json (ifGenerationMatch=0)
-        env:
-          IMAGE_DIGEST: ${{ steps.deployed.outputs.image_digest }}
-          CODE_MANIFEST_DIGEST: ${{ steps.deployed.outputs.code_manifest_digest }}
+      - name: Verify source-tree code_manifest_digest matches in-image value
+        run: |
+          set -euo pipefail
+          source_code="$(PYTHONPATH=src python3 -c 'from shadow.v2_observation import code_manifest_digest; print(code_manifest_digest())')"
+          if [ "${source_code}" != "${IMAGE_CODE_DIGEST}" ]; then
+            echo "code_manifest_digest mismatch: source=${source_code} != image=${IMAGE_CODE_DIGEST}" >&2
+            exit 1
+          fi
+          echo "Verified source code_manifest_digest == image code_manifest_digest: ${source_code}"
+
+      - name: Authenticate to GCP as dedicated genesis service account via WIF
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3
+        with:
+          workload_identity_provider: ${{ vars.DEPLOY_WIF_PROVIDER }}
+          service_account: ${{ vars.V2_S4_GENESIS_SERVICE_ACCOUNT }}
+
+      - name: Set up gcloud CLI
+        uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3.0.1
+
+      - name: Cross-check Tiingo SPY month-end regime and write genesis.json (ifGenerationMatch=0)
         run: |
           set -euo pipefail
           TIINGO_API_KEY="$(gcloud secrets versions access latest \
@@ -175,7 +139,7 @@ jobs:
             --start "${GENESIS_START}" \
             --prior-regime-risk-on "${GENESIS_PRIOR_REGIME}" \
             --image-digest "${IMAGE_DIGEST}" \
-            --code-digest "${CODE_MANIFEST_DIGEST}" \
+            --image-code-digest "${IMAGE_CODE_DIGEST}" \
             --head-bucket "${V2_S4_HEAD_BUCKET}")"
           echo "${result}"
           {

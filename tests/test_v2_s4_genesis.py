@@ -1,8 +1,8 @@
-"""Offline tests for V2-S4 genesis verification, Tiingo regime cross-check, and workflow contracts."""
+"""Offline tests for V2-S4 genesis verification, month-end Tiingo regime cross-check, and workflow contracts."""
 
 from __future__ import annotations
 
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from io import BytesIO
 import json
 import os
@@ -10,6 +10,7 @@ from pathlib import Path
 import sys
 import unittest
 from unittest.mock import patch
+from zoneinfo import ZoneInfo
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -19,6 +20,8 @@ from deploy.cloudrun import v2_s4_genesis as gen
 from quant_platform_kit.risk.v2_policy import load_v2_policy
 from shadow import v2_observation as job
 from shadow.v2_feeder import load_calendar_spec
+
+_ET = ZoneInfo("America/New_York")
 
 
 class _FakeHTTPResponse:
@@ -48,13 +51,23 @@ class _FakeHTTPSConnection:
         pass
 
 
+def _weekday_dates(start_day: date, count: int) -> list[str]:
+    out: list[str] = []
+    cur = start_day
+    while len(out) < count:
+        if cur.weekday() < 5:
+            out.append(cur.isoformat())
+        cur += timedelta(days=1)
+    return out
+
+
 class V2S4GenesisTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.calendar = load_calendar_spec()
         cls.policy = load_v2_policy()
 
-    def test_pinned_digests_match_frozen_repo_artifacts_and_reject_drift(self):
+    def test_pinned_digests_and_source_vs_image_code_manifest_match(self):
         gen.verify_pinned_digests(
             policy_digest=self.policy.spec_digest,
             calendar_digest=self.calendar["spec_digest"],
@@ -69,62 +82,91 @@ class V2S4GenesisTests(unittest.TestCase):
                 policy_digest=self.policy.spec_digest,
                 calendar_digest="0" * 64,
             )
+        src_code = job.code_manifest_digest()
+        gen.verify_code_manifest_match(source_code_digest=src_code, image_code_digest=src_code)
+        with self.assertRaisesRegex(ValueError, "code_manifest_digest mismatch"):
+            gen.verify_code_manifest_match(source_code_digest=src_code, image_code_digest="f" * 64)
 
-    def test_resolve_prior_trading_day_handles_2026_12_01_and_rejects_holidays(self):
-        self.assertEqual(gen.resolve_prior_trading_day("2026-12-01", self.calendar), "2026-11-30")
-        with self.assertRaisesRegex(ValueError, "not an eligible XNYS trading day"):
-            gen.resolve_prior_trading_day("2026-12-25", self.calendar)
-        with self.assertRaisesRegex(ValueError, "not an eligible XNYS trading day"):
-            gen.resolve_prior_trading_day("2026-11-29", self.calendar)
+    def test_validate_genesis_start_requires_exact_next_scheduled_ny_session(self):
+        # Regular Monday before 17:30 ET -> today is the next scheduled session.
+        before_regular = datetime(2026, 12, 14, 11, 30, tzinfo=_ET).astimezone(timezone.utc)
+        self.assertEqual(gen.resolve_next_scheduled_session(self.calendar, now=before_regular), "2026-12-14")
+        self.assertEqual(gen.validate_genesis_start("2026-12-14", self.calendar, now=before_regular), "2026-12-14")
+        with self.assertRaisesRegex(ValueError, "must equal the next scheduled XNYS session"):
+            gen.validate_genesis_start("2026-12-15", self.calendar, now=before_regular)
+        with self.assertRaisesRegex(ValueError, "must equal the next scheduled XNYS session"):
+            gen.validate_genesis_start("2026-12-01", self.calendar, now=before_regular)
 
-    def test_cross_check_prior_regime_converges_inside_hysteresis_band_and_rejects_mismatch(self):
-        # Build a realistic 300-bar series: rises well above +2% SMA200 band (locking risk_on=True),
-        # then finishes on a bar with close=732.92 vs SMA200=731.27 (inside the +/-2% hysteresis band).
-        warmup = [500.0 + i * 1.2 for i in range(100)]
-        # Last 200 closes whose exact mean is 731.27 and final close is 732.92:
-        # 199 bars at x + 732.92 = 200 * 731.27 -> x = (146254.0 - 732.92) / 199
-        bar_val = (200.0 * 731.27 - 732.92) / 199.0
-        closes_bull = warmup + [bar_val] * 199 + [732.92]
+        # Regular Monday at 17:35 ET (past 17:30 trigger) -> Tuesday 2026-12-15.
+        after_regular = datetime(2026, 12, 14, 17, 35, tzinfo=_ET).astimezone(timezone.utc)
+        self.assertEqual(gen.resolve_next_scheduled_session(self.calendar, now=after_regular), "2026-12-15")
+        with self.assertRaisesRegex(ValueError, "must equal the next scheduled XNYS session"):
+            gen.validate_genesis_start("2026-12-14", self.calendar, now=after_regular)
+
+        # Half-day 2026-12-24 before 14:30 ET -> 2026-12-24; after 14:30 ET -> skips Christmas & weekend to 2026-12-28.
+        before_half = datetime(2026, 12, 24, 14, 0, tzinfo=_ET).astimezone(timezone.utc)
+        after_half = datetime(2026, 12, 24, 14, 35, tzinfo=_ET).astimezone(timezone.utc)
+        self.assertEqual(gen.resolve_next_scheduled_session(self.calendar, now=before_half), "2026-12-24")
+        self.assertEqual(gen.resolve_next_scheduled_session(self.calendar, now=after_half), "2026-12-28")
+
+        # Prior completed month-end for any December 2026 start is 2026-11-30.
+        self.assertEqual(gen.resolve_last_completed_month_end("2026-12-15", self.calendar), "2026-11-30")
+
+    def test_cross_check_prior_regime_advances_only_at_month_ends_and_ignores_intramonth_breach(self):
+        # Construct weekday dates spanning 2025-09 through 2026-11-30 (~325 trading days).
+        all_days = [d for d in _weekday_dates(date(2025, 9, 1), 340) if d <= "2026-11-30"]
+        self.assertEqual(all_days[-1], "2026-11-30")
+        nov_indices = [i for i, d in enumerate(all_days) if d.startswith("2026-11")]
+        self.assertGreaterEqual(len(nov_indices), 15)
+
+        # Ramp upward cleanly through 2026-10-30 so October month-end closes > +2% above SMA200 (risk_on = True).
+        prices = [500.0 + i * 0.9 for i in range(len(all_days))]
+        # Intra-month breach in mid-November: drop sharply (> -10% below SMA200), then recover inside +/-2% band by 2026-11-30!
+        # A daily hysteresis walk would flip to False mid-November and stay False at 2026-11-30;
+        # the frozen month-end-only rule (#49) MUST keep True because the breach recovered before 2026-11-30!
+        mid_nov = nov_indices[len(nov_indices) // 2]
+        for k in range(mid_nov - 2, mid_nov + 2):
+            prices[k] = 550.0  # >10% below ~690 SMA200
+        # Final bar 2026-11-30 recovers right near SMA200 (inside +/-2% hysteresis band).
+        sma_before_last = sum(prices[-200:-1]) / 199.0
+        prices[-1] = round(sma_before_last * 1.002, 4)
+
+        series = list(zip(all_days, prices, strict=True))
         summary = gen.cross_check_prior_regime(
-            closes=closes_bull,
+            series=series,
             requested_risk_on=True,
             sma_window=200,
             hysteresis_band=0.02,
         )
         self.assertIs(summary["computed_risk_on"], True)
-        self.assertAlmostEqual(summary["last_close"], 732.92, places=2)
-        self.assertAlmostEqual(summary["sma_value"], 731.27, places=2)
+        self.assertEqual(summary["as_of_month_end"], "2026-11-30")
         self.assertEqual(summary["reason_code"], "INSIDE_HYSTERESIS_HOLD_PRIOR")
 
         with self.assertRaisesRegex(ValueError, "prior_regime_risk_on mismatch"):
             gen.cross_check_prior_regime(
-                closes=closes_bull,
+                series=series,
                 requested_risk_on=False,
                 sma_window=200,
                 hysteresis_band=0.02,
             )
 
-        # Bearish convergence: falls below -2% lower band -> risk_on=False.
-        closes_bear = [750.0] * 210 + [650.0] * 30
-        summary_bear = gen.cross_check_prior_regime(
-            closes=closes_bear,
+        # Conversely, a breach that persists THROUGH month-end 2026-11-30 flips risk_on to False.
+        bear_prices = list(prices)
+        bear_prices[-1] = round(sma_before_last * 0.90, 4)
+        bear_series = list(zip(all_days, bear_prices, strict=True))
+        bear_summary = gen.cross_check_prior_regime(
+            series=bear_series,
             requested_risk_on=False,
             sma_window=200,
             hysteresis_band=0.02,
         )
-        self.assertIs(summary_bear["computed_risk_on"], False)
-        with self.assertRaisesRegex(ValueError, "prior_regime_risk_on mismatch"):
-            gen.cross_check_prior_regime(
-                closes=closes_bear,
-                requested_risk_on=True,
-                sma_window=200,
-                hysteresis_band=0.02,
-            )
+        self.assertIs(bear_summary["computed_risk_on"], False)
 
-        # Flat series that never leaves +/-2% band fails closed as ambiguous across seeds.
+        # Flat series that never leaves +/-2% at any month-end fails closed as ambiguous.
+        flat_series = [(d, 700.0) for d in all_days]
         with self.assertRaisesRegex(ValueError, "did not converge"):
             gen.cross_check_prior_regime(
-                closes=[700.0] * 250,
+                series=flat_series,
                 requested_risk_on=True,
                 sma_window=200,
                 hysteresis_band=0.02,
@@ -138,23 +180,26 @@ class V2S4GenesisTests(unittest.TestCase):
         ]
         parsed = gen.parse_tiingo_spy_adj_closes(json.dumps(rows).encode(), as_of_date="2026-11-30")
         self.assertEqual(parsed[-1], ("2026-11-30", 735.0))
-        with self.assertRaisesRegex(ValueError, "missing prior session"):
+        with self.assertRaisesRegex(ValueError, "missing prior month-end session"):
             gen.parse_tiingo_spy_adj_closes(json.dumps(rows[:-1]).encode(), as_of_date="2026-11-30")
 
     def test_build_genesis_payload_matches_v2_observation_runtime_contract(self):
         img = "a" * 64
         code = job.code_manifest_digest()
+        now_before = datetime(2026, 12, 14, 18, 0, tzinfo=_ET).astimezone(timezone.utc)
         payload = gen.build_genesis_payload(
-            start="2026-12-01",
+            start="2026-12-15",
             prior_regime_risk_on=True,
             image_digest=img,
-            code_digest=code,
+            source_code_digest=code,
+            image_code_digest=code,
             policy_digest=self.policy.spec_digest,
             calendar_digest=self.calendar["spec_digest"],
             calendar=self.calendar,
+            now=now_before,
         )
         self.assertEqual(payload["previous"], job.GENESIS_PREV)
-        self.assertEqual(payload["start"], "2026-12-01")
+        self.assertEqual(payload["start"], "2026-12-15")
         self.assertIs(payload["prior_regime_risk_on"], True)
         self.assertEqual(
             payload["identity"],
@@ -165,7 +210,6 @@ class V2S4GenesisTests(unittest.TestCase):
                 "policy": gen.EXPECTED_POLICY_DIGEST,
             },
         )
-        # Verify v2_observation accepts this genesis payload cleanly (before start date -> not_due).
         store = {("heads", "genesis.json"): json.dumps(payload).encode()}
 
         class _Store:
@@ -176,18 +220,22 @@ class V2S4GenesisTests(unittest.TestCase):
             patch.dict(os.environ, V2_HEAD_BUCKET="heads", V2_DATA_BUCKET="data", V2_IMAGE_DIGEST=img),
             patch.object(job, "Objects", return_value=_Store()),
         ):
-            self.assertEqual(job.run(now=lambda: datetime(2026, 11, 30, 17, 31, tzinfo=job._ET)), "not_due")
+            self.assertEqual(job.run(now=lambda: datetime(2026, 12, 14, 17, 31, tzinfo=_ET)), "not_due")
 
     def test_write_genesis_if_absent_enforces_generation_match_zero(self):
         calls: list = []
+        now_before = datetime(2026, 12, 14, 18, 0, tzinfo=_ET).astimezone(timezone.utc)
+        code = job.code_manifest_digest()
         payload = gen.build_genesis_payload(
-            start="2026-12-01",
+            start="2026-12-15",
             prior_regime_risk_on=True,
             image_digest="a" * 64,
-            code_digest="b" * 64,
+            source_code_digest=code,
+            image_code_digest=code,
             policy_digest=gen.EXPECTED_POLICY_DIGEST,
             calendar_digest=gen.EXPECTED_CALENDAR_DIGEST,
             calendar=self.calendar,
+            now=now_before,
         )
         res = gen.write_genesis_if_absent(
             head_bucket="example-v2-heads",
@@ -205,7 +253,6 @@ class V2S4GenesisTests(unittest.TestCase):
         self.assertIn("ifGenerationMatch=0", calls[0][2])
         self.assertIn("name=genesis.json", calls[0][2])
 
-        # Existing object -> GCS returns 412 -> must fail closed and never overwrite.
         with self.assertRaises(FileExistsError):
             gen.write_genesis_if_absent(
                 head_bucket="example-v2-heads",
@@ -231,6 +278,13 @@ class V2S4GenesisTests(unittest.TestCase):
             self.assertIn("google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db", wf)
             self.assertIn(gen.EXPECTED_POLICY_DIGEST, wf)
             self.assertIn(gen.EXPECTED_CALENDAR_DIGEST, wf)
+        # Deploy uses DEPLOY_SERVICE_ACCOUNT; genesis uses dedicated V2_S4_GENESIS_SERVICE_ACCOUNT.
+        self.assertIn("service_account: ${{ vars.DEPLOY_SERVICE_ACCOUNT }}", deploy_wf)
+        self.assertIn("service_account: ${{ vars.V2_S4_GENESIS_SERVICE_ACCOUNT }}", genesis_wf)
+        self.assertNotIn("DEPLOY_SERVICE_ACCOUNT", genesis_wf)
+        # No default start date variable in genesis workflow.
+        self.assertNotIn("V2_S4_GENESIS_START", genesis_wf)
+        self.assertNotIn("2026-12-01", genesis_wf)
         self.assertIn("30 14,17 * * 1-5", deploy_wf)
         self.assertIn("America/New_York", deploy_wf)
         self.assertIn("--tasks=1", deploy_wf)
