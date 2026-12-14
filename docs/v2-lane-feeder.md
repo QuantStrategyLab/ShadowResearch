@@ -109,9 +109,11 @@ and sorted.
   reads or writes the `prod-sh2-v2` chain. It reuses only the permitted
   read-only row selector from `shadow.feeder`, the Tiingo adapter, the V2 lane,
   and the C-SA-22 calendar consumer.
-- An existing record supplies `prev_record_sha256` and the prior
-  `regime.risk_on` hysteresis state. A caller-supplied
-  `--prior-regime-risk-on` must match it or the append fails closed.
+- The latest record supplies `prev_record_sha256`. The prior `regime.risk_on`
+  hysteresis state is the strategy state: it comes from the latest month-end
+  decision record (the genesis value until the first one), and daily records
+  never change it. A caller-supplied `--prior-regime-risk-on` must match it
+  or the append fails closed.
 - An empty lane requires an explicit boolean prior regime; it is never
   defaulted.
 - Signal dates must strictly increase and one `spec_digest` is enforced per

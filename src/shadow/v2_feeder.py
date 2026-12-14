@@ -32,7 +32,7 @@ from __future__ import annotations
 import argparse
 import calendar as _calendar
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, timedelta
 from decimal import Decimal, InvalidOperation
 import hashlib
@@ -857,6 +857,23 @@ def _completed_month_end_sessions(
     return tuple(month_ends)
 
 
+def _next_strategy_prior(
+    prior: bool,
+    *,
+    signal_date: str,
+    risk_on: bool,
+    calendar_spec: Mapping[str, Any],
+) -> bool:
+    """Carry the monthly strategy state: only a month-end decision replaces it.
+
+    Daily records keep logging their own ``regime.risk_on`` for monitoring, but
+    the frozen rule holds the prior from the last month-end decision.
+    """
+    if _completed_month_end_sessions(signal_date, calendar_spec)[-1] == signal_date:
+        return risk_on
+    return prior
+
+
 @dataclass(frozen=True)
 class V2FeederInputs:
     """Causally derived inputs and their normalized archive representation."""
@@ -1334,22 +1351,37 @@ def build_v2_feeder_plan(
     resolve_calendar_session(signal_date, calendar)
     symbols = derive_required_symbols(policy)
     state = _read_lane_state(lane_dir, resolved_chain)
+    if lane_dir is not None and state.records and state.lane is not None:
+        archive_root = Path(lane_dir) / "archive"
+        # Fold the lane to the strategy state: the genesis prior declared in the
+        # first archive manifest, replaced only at month-end decision records.
+        strategy_prior: bool | None = None
+        for index, record in enumerate(state.records):
+            envelope = record["envelope"]
+            rec_date = str(envelope["signal_date"])
+            _, manifest = _verify_archive_payloads(
+                archive_root / rec_date,
+                signal_date=rec_date,
+                spec=policy,
+                chain_id=state.lane.chain_id,
+            )
+            if index == 0:
+                strategy_prior = manifest.get("prior_regime_risk_on")
+                if not isinstance(strategy_prior, bool):
+                    raise V2FeederError(f"archive_prior_regime_missing:{rec_date}")
+            strategy_prior = _next_strategy_prior(
+                strategy_prior,
+                signal_date=rec_date,
+                risk_on=bool(envelope["regime"]["risk_on"]),
+                calendar_spec=calendar,
+            )
+        state = replace(state, prior_regime_risk_on=strategy_prior)
     prior, prev_hash = _resolve_continuity(
         state,
         signal_date=signal_date,
         spec_digest=policy.spec_digest,
         prior_regime_risk_on=prior_regime_risk_on,
     )
-    if lane_dir is not None and state.records and state.lane is not None:
-        archive_root = Path(lane_dir) / "archive"
-        for record in state.records:
-            rec_date = str(record["envelope"]["signal_date"])
-            _verify_archive_payloads(
-                archive_root / rec_date,
-                signal_date=rec_date,
-                spec=policy,
-                chain_id=state.lane.chain_id,
-            )
     if payloads is None:
         payloads = load_payloads(
             symbols=symbols,
@@ -2099,7 +2131,7 @@ def replay_v2_lane(
     )
     signal_dates = [str(record["envelope"]["signal_date"]) for record in records]
     archive_root = root / "archive"
-    previous_risk_on: bool | None = None
+    strategy_prior: bool | None = None
     previous_sha = GENESIS_PREV_RECORD_SHA256
     for index, record in enumerate(records):
         envelope = record["envelope"]
@@ -2122,7 +2154,7 @@ def replay_v2_lane(
         manifest_prior = manifest.get("prior_regime_risk_on")
         if not isinstance(manifest_prior, bool):
             raise V2FeederError(f"archive_prior_regime_missing:{signal_date}")
-        expected_prior = previous_risk_on if index > 0 else manifest_prior
+        expected_prior = strategy_prior if index > 0 else manifest_prior
         if index > 0 and manifest_prior is not expected_prior:
             raise V2FeederError(f"archive_prior_regime_mismatch:{signal_date}")
         if manifest.get("prev_record_sha256") != previous_sha:
@@ -2156,7 +2188,12 @@ def replay_v2_lane(
             raise V2FeederError(f"replay_envelope_sha256_mismatch:{signal_date}")
         if rebuilt_envelope.as_dict() != dict(envelope):
             raise V2FeederError(f"replay_envelope_mismatch:{signal_date}")
-        previous_risk_on = bool(rebuilt_envelope.envelope["regime"]["risk_on"])
+        strategy_prior = _next_strategy_prior(
+            expected_prior,
+            signal_date=signal_date,
+            risk_on=bool(rebuilt_envelope.envelope["regime"]["risk_on"]),
+            calendar_spec=calendar,
+        )
         previous_sha = rebuilt_envelope.envelope_sha256
 
     return {
