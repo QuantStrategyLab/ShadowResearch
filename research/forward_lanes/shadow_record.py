@@ -18,11 +18,23 @@ import json
 import os
 import sys
 import datetime as dt
+from zoneinfo import ZoneInfo
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 T0F = os.path.join(HERE, "t0-ledger.json")
 LEDGER = os.path.join(HERE, "ledger")
 SESSIONS_E1 = 126
+MARKET_TZ = ZoneInfo("America/New_York")
+MARKET_CLOSE_CUTOFF = dt.time(16, 30)  # 30m after 16:00 ET regular US close
+
+
+def default_session_date(now=None):
+    """Latest completed US market calendar date in America/New_York."""
+    now_utc = now if now is not None else dt.datetime.now(dt.timezone.utc)
+    if now_utc.tzinfo is None:
+        now_utc = now_utc.replace(tzinfo=dt.timezone.utc)
+    now_et = now_utc.astimezone(MARKET_TZ)
+    return now_et.date() - dt.timedelta(days=1) if now_et.time() < MARKET_CLOSE_CUTOFF else now_et.date()
 # Fields that only exist at the moment of the session (never reconstructed after the fact).
 POINT_IN_TIME = ("nav", "premium_discount_pct", "expense_ratio", "bid_ask_spread_proxy_close", "btc_spot_ref", "weekend_btc_move_vs_next_open_gap")
 
@@ -167,7 +179,7 @@ def run_sessions(t0, today, holidays, fetch, t0h, ledger, backfill=True, cal=Non
 def load_ctx(a):
     if not os.path.exists(T0F): sys.exit("no t0-ledger.json: the clock has not been started (needs Owner approval of T0)")
     with open(T0F) as fh: t0 = json.load(fh)
-    day = dt.date.fromisoformat(a.date) if a.date else dt.datetime.now(dt.timezone.utc).date()
+    day = dt.date.fromisoformat(a.date) if a.date else default_session_date()
     if day < dt.date.fromisoformat(t0["t0"]): sys.exit("date before T0")
     with open(os.path.join(HERE, "lanes.json")) as fh: holidays = set(json.load(fh).get("us_market_holidays", []))
     if sha(os.path.join(HERE, "lanes.json")) != t0["lane_config_sha256"]: sys.exit("lanes.json differs from the frozen lane_config_sha256")

@@ -134,6 +134,28 @@ class BackfillTest(unittest.TestCase):
         self.assertEqual(t0["t0"], "2026-12-15")
         self.assertEqual(sr.sha(os.path.join(base, "lanes.json")), t0["lane_config_sha256"])
 
+    def test_default_session_date_uses_ny_close_not_utc(self):
+        # 2026-12-17T03:33Z is 2026-12-16 22:33 EST (after Dec 16 close, before Dec 17 open).
+        self.assertEqual(
+            sr.default_session_date(dt.datetime(2026, 12, 17, 3, 33, tzinfo=dt.timezone.utc)),
+            dt.date(2026, 12, 16),
+        )
+        # 2026-12-16T23:45Z is 2026-12-16 18:45 EST -> Dec 16.
+        self.assertEqual(
+            sr.default_session_date(dt.datetime(2026, 12, 16, 23, 45, tzinfo=dt.timezone.utc)),
+            dt.date(2026, 12, 16),
+        )
+        # 2026-12-17T14:00Z is 2026-12-17 09:00 EST (before close) -> previous day Dec 16.
+        self.assertEqual(
+            sr.default_session_date(dt.datetime(2026, 12, 17, 14, 0, tzinfo=dt.timezone.utc)),
+            dt.date(2026, 12, 16),
+        )
+        # 2026-12-17T21:30Z is 2026-12-17 16:30 EST (at cutoff) -> Dec 17.
+        self.assertEqual(
+            sr.default_session_date(dt.datetime(2026, 12, 17, 21, 30, tzinfo=dt.timezone.utc)),
+            dt.date(2026, 12, 17),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
