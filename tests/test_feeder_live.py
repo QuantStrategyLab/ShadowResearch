@@ -656,7 +656,7 @@ class LiveFeederAdaptersTest(unittest.TestCase):
             self.assertEqual(by_inst["XNDX"]["eligibility"]["reason"], "session_not_in_payload")
             self.assertIsNone(by_inst["TBILL_3M"]["normalized_value"])
             self.assertEqual(by_inst["TBILL_3M"]["eligibility"]["reason"], "source_unavailable:fred")
-            self.assertEqual(clk.sleeps, [])
+            self.assertEqual(clk.sleeps, [15.0, 30.0])  # only the FRED outage is retried
 
             # Revision rev=1 with SOFR 'R', Tiingo 429 throttle on SOXX, and verified FRED T-1 vintage
             nyfed_rev = json.dumps(

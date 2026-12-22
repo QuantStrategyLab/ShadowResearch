@@ -28,6 +28,7 @@ from shadow.feeder import (
     select_treasury_tbill_row,
     select_yahoo_close,
 )
+from shadow.fetch_retry import with_retry
 from shadow.http_limits import (
     DEFAULT_HTTP_TOTAL_TIMEOUT_SECONDS,
     make_deadline_http_handlers,
@@ -874,7 +875,11 @@ def emit_live_market_records(
     )
     nyfed = NyFedSofrAdapter(transport=resolved_transport)
     treasury = TreasuryYieldAdapter(transport=resolved_transport, endpoint=treasury_endpoint)
-    fred = FredDgs3moAdapter(transport=resolved_transport, endpoint=fred_endpoint)
+    fred_transport = with_retry(
+        resolved_transport, retry_on=SourceUnavailableError, clock=clock, sleeper=sleeper,
+        deadline_monotonic=deadline_monotonic,
+    )
+    fred = FredDgs3moAdapter(transport=fred_transport, endpoint=fred_endpoint)
 
     eff_series = tuple(series) if series is not None else LIVE_SERIES
     provider_for = dict(LIVE_PROVIDERS)
@@ -886,6 +891,7 @@ def emit_live_market_records(
     missing_reasons: dict[str, tuple[str, dict]] = {}
     per_inst_retrieval_utc: dict[str, str] = {}
     utc_fn = utc_clock if utc_clock is not None else (lambda: datetime.now(timezone.utc))
+    fixed_utc = retrieval_time_utc if utc_clock is None else None
     prev_trading_date = resolve_previous_trading_date(spec, "XNYS", session_date)
     tiingo_lookback_days = (
         max(0, (date.fromisoformat(session_date) - date.fromisoformat(prev_trading_date)).days)
@@ -901,11 +907,7 @@ def emit_live_market_records(
                 f"source_unavailable:{provider}",
                 {"detail": "fetch_budget_exhausted"},
             )
-            per_inst_retrieval_utc[inst] = (
-                _format_utc_ms(utc_fn())
-                if (utc_clock is not None or retrieval_time_utc is None)
-                else retrieval_time_utc
-            )
+            per_inst_retrieval_utc[inst] = fixed_utc or _format_utc_ms(utc_fn())
             continue
         try:
             if kind == "etf_tiingo":
@@ -933,10 +935,7 @@ def emit_live_market_records(
         except Exception as exc:
             payloads[inst] = None
             missing_reasons[inst] = _failure_reason_and_disclosures(provider, exc)
-        if utc_clock is not None or retrieval_time_utc is None:
-            per_inst_retrieval_utc[inst] = _format_utc_ms(utc_fn())
-        else:
-            per_inst_retrieval_utc[inst] = retrieval_time_utc
+        per_inst_retrieval_utc[inst] = fixed_utc or _format_utc_ms(utc_fn())
 
     archive_names = {
         inst: (
