@@ -27,6 +27,10 @@ They are sourced only from Tiingo, the NY Fed Markets API, and keyless FRED:
 | `SOFR` | NY Fed Markets API | SOFR | T-1 effective date enforced; lag disclosed |
 | `TBILL_3M` | FRED | `DGS3MO` | T-1 effective date enforced (same rule as SOFR); lag disclosed |
 
+A FRED request that times out or returns `403`, `408`, `429` or `5xx` is retried after 15 and then
+30 seconds, within the market-fetch budget. A late, missing or malformed observation is never retried.
+If the third attempt fails, `O1` still rejects the session with `source_unavailable:fred`.
+
 `TIINGO_API_KEY` remains the only required secret and is read from the environment / Secret Manager.
 `config/*-scheduler.json` carries `fred_endpoint` (`id=DGS3MO`) and `tiingo_api_key_env`; it carries
 **no** `yahoo_symbol_map` or `treasury_endpoint` on the required path. The legacy Yahoo/Treasury
