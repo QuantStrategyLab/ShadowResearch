@@ -90,7 +90,7 @@ def run_cloudrun_job(
     bitcoin_merkle_roots_path: str | Path | None = None,
     trusted_head_anchor_path: str | Path | None = None,
 ) -> dict[str, object]:
-    """Execute one idempotent Cloud Run Job task against vendored FUSE-1 + csa22-v2."""
+    """Execute one idempotent Cloud Run Job task against vendored FUSE-1 and the chain's calendar."""
     env = dict(os.environ) if environ is None else dict(environ)
     eff_config_path = (
         Path(config_path)

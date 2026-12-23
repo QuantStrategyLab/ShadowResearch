@@ -435,6 +435,8 @@ class SizingStackTest(unittest.TestCase):
                 "src/shadow/feeder_live.py",
                 "src/shadow/replay.py",
                 "src/shadow/ots.py",
+                "src/shadow/fetch_retry.py",
+                "src/shadow/production_chain.py",
             ):
                 target = tmp_repo / mod
                 orig = target.read_text(encoding="utf-8")

@@ -1293,7 +1293,7 @@ def check_forward_clock_credit(
             else {}
         )
         is_sh2_prod_chain = isinstance(first_body, dict) and (
-            first_body.get("calendar_version") == "csa22-v2"
+            first_body.get("calendar_version") in ("csa22-v2", "csa22-v3")
             or str(first_body.get("chain_id", "")).startswith("prod-sh2-")
             or first_body.get("ledger_mode") == "stage_n_production"
         )
@@ -1458,7 +1458,7 @@ def check_forward_clock_credit(
             if (
                 ev_spec == PINNED_FUSE_SPEC_VERSION
                 or top_engine_hash == PINNED_FUSE_ENGINE_HASH
-                or body.get("calendar_version") == "csa22-v2"
+                or body.get("calendar_version") in ("csa22-v2", "csa22-v3")
             ):
                 nrs_sha = ev_obj.get("next_row_state_sha256")
                 if not isinstance(nrs_sha, str) or not _HEX64_RE.fullmatch(nrs_sha):

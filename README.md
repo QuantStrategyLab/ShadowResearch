@@ -23,7 +23,7 @@ B0 = USD 50,000 (a record, not real money); H = 0.
 ## Layout
 
 - `config/` — pinned drill/production scheduler and OpenTimestamps anchor configuration.
-  The CLK-01 production source chain (`prod-sh2-v2`) resolves all seven required
+  The CLK-01 production source chains (`prod-sh2-v2` for 2026, `prod-sh2-v3` for 2027) resolve all seven required
   series from Tiingo, the NY Fed Markets API, and keyless FRED; see
   [`docs/sh2-cloudrun-runbook.md`](docs/sh2-cloudrun-runbook.md) §1.1.
 - `deploy/scheduler/` — user-level systemd, watchdog, and `launchd` drill templates.
