@@ -104,9 +104,29 @@ class BackfillTest(unittest.TestCase):
         def none(t, d, backfill=False):
             return None
 
-        self.assertEqual(self.run_to("2027-01-04", fetch=none), 11)
-        self.assertEqual(self.run_to("2027-01-04", fetch=none), 11)
+        self.assertEqual(self.run_to("2027-01-04", fetch=none), 10)  # BTC-USD may be late on its first day
+        self.assertEqual(self.run_to("2027-01-04", fetch=none), 10)  # BTC-USD may be late on its first day
         self.assertEqual(len(rows(self.ledger)), 4)
+
+    def test_late_btc_is_pending_for_one_day_only(self):
+        def late(ticker, day, backfill=False):
+            return None if ticker == "BTC-USD" else fetch_ok(ticker, day, backfill)
+
+        self.assertEqual(self.run_to("2027-01-04", fetch=late), 0)
+        row = next(x for x in rows(self.ledger, "ibit_budget") if x["ticker"] == "BTC-USD")
+        self.assertEqual((row["close"], row["fetch_failed"]), ("NA", "true"))
+        with open(os.path.join(self.ledger, "errors.log")) as fh:
+            self.assertIn("BTC-USD not published yet", fh.read())
+        self.assertEqual(self.run_to("2027-01-05", fetch=late), 1)  # Jan 4 is still absent
+        self.assertEqual(self.run_to("2027-01-06"), 0)
+
+    def test_btc_source_error_still_fails(self):
+        def broken(ticker, day, backfill=False):
+            if ticker == "BTC-USD":
+                raise RuntimeError("boom")
+            return fetch_ok(ticker, day, backfill)
+
+        self.assertEqual(self.run_to("2027-01-04", fetch=broken), 1)
 
     @unittest.skipIf(importlib.util.find_spec("pandas_market_calendars") is None, "pandas_market_calendars not installed")
     def test_xnys_calendar_excludes_christmas_2026(self):
