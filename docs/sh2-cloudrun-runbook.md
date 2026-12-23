@@ -74,3 +74,24 @@ The SH2S input change is a **new spec/chain**. Never point the new image at `pro
 5. Verify the first completeness report shows all seven required series `arrived` with the
    `XNDX`/`SEMI` proxy labels, the `SEMI` substitution disclosure, and the `TBILL_3M` `T-1`
    lag / `FRED:DGS3MO` source disclosure. Replay must return `bit_for_bit_match: true`.
+
+### 4.2 Yearly chain for 2027 (`prod-sh2-v3`)
+
+Each chain pins its code hash, config hash and calendar digest. `csa22-v2` ends on
+2026-12-31, so 2027 needs a new chain with
+[`config/production-scheduler-2027.json`](../config/production-scheduler-2027.json).
+Never point a changed image at an existing chain: every append is refused with
+`distinct_chain_required`.
+
+1. Keep the 2026 image, config and state until the 2026-12-31 session is committed. Pause
+   both job triggers after that run and keep the old state read-only.
+2. Copy the deployed 2026 config. Change only `chain_id`, `calendar_version` and
+   `calendar_spec_digest` to the values in the 2027 file.
+3. Deploy the new image with that config and complete the genesis steps in section 4.1 with
+   a new data prefix and a new anchor path.
+4. Start on **2027-01-05**. The 2027-01-04 session cannot start the chain, because its prior
+   session is outside the 2027 calendar and the one-day return cannot be computed. Resume
+   only the end-of-day trigger for the first run. Resume the half-day trigger after the
+   first commit.
+5. Twenty consecutive sessions from 2027-01-05 end on 2027-02-02. A missed session restarts
+   the count.

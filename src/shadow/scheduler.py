@@ -43,7 +43,6 @@ from shadow.feeder_live import (
 )
 from shadow.fuse_adapter import (
     EngineIdentityError,
-    PINNED_CSA22_V2_DIGEST,
     PINNED_FUSE_ENGINE_HASH,
     PINNED_FUSE_SPEC_VERSION,
     ProductionChainLockedError,
@@ -88,6 +87,16 @@ from shadow.ledger import (
 )
 from shadow.manifest import _normalize_config_value
 from shadow.ots import DEFAULT_OTS_CALENDARS, OpenTimestampsClient, OtsTransport, build_synthetic_ots_fixture
+from shadow.production_chain import (
+    PRODUCTION_CHAIN_CALENDARS as PRODUCTION_CHAIN_CALENDARS,
+    PRODUCTION_CONFIG_CHAIN_ID as PRODUCTION_CONFIG_CHAIN_ID,
+    PRODUCTION_CONFIG_SCHEMA_VERSION,
+    CalendarCoverageError,
+    DrillOnlyViolationError,
+    ProductionConfigIdentityError,
+    require_chain_calendar,
+    require_production_identity,
+)
 from shadow.replay import replay_window
 from shadow.sizing import INSTRUMENT_ORDER, canonical_decimal_str, policy_config_hash
 
@@ -95,8 +104,6 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_SCHEDULER_CONFIG_PATH = REPO_ROOT / "config" / "drill-scheduler.json"
 DEFAULT_PRODUCTION_CONFIG_PATH = REPO_ROOT / "config" / "production-scheduler.json"
 DEFAULT_DEPLOY_DIR = REPO_ROOT / "deploy" / "scheduler"
-PRODUCTION_CONFIG_SCHEMA_VERSION = "sh2-production-scheduler-v2"
-PRODUCTION_CONFIG_CHAIN_ID = "prod-sh2-v2"
 DRILL_CONFIG_SCHEMA_VERSION = "sh1-drill-scheduler-v2"
 _LIVE_SERIES_BY_SCHEMA_VERSION = {
     PRODUCTION_CONFIG_SCHEMA_VERSION: LIVE_SERIES,
@@ -131,32 +138,6 @@ def _parse_strict_hhmm(raw_val: object, *, field_name: str) -> tuple[int, int, s
     if not (0 <= hour <= 23 and 0 <= minute <= 59):
         raise ValueError(f"missing_or_invalid_{field_name}:{raw_val!r}")
     return hour, minute, raw_val
-
-
-class DrillOnlyViolationError(RuntimeError):
-    """Raised if scheduler configuration or call attempts production / CLK-01 execution."""
-
-
-class ProductionConfigIdentityError(DrillOnlyViolationError, ValueError):
-    """Raised when a production config is not the validated v2 schema/chain pair."""
-
-
-def _require_production_v2_identity(schema_version: object, chain_id: object) -> None:
-    """Fail closed unless a production config is exactly the validated v2 schema/chain pair."""
-    if (
-        schema_version != PRODUCTION_CONFIG_SCHEMA_VERSION
-        or chain_id != PRODUCTION_CONFIG_CHAIN_ID
-    ):
-        raise ProductionConfigIdentityError(
-            "unsupported_production_config_identity:"
-            f"schema_version={schema_version!r},chain_id={chain_id!r};"
-            f"required schema_version={PRODUCTION_CONFIG_SCHEMA_VERSION!r},"
-            f"chain_id={PRODUCTION_CONFIG_CHAIN_ID!r}"
-        )
-
-
-class CalendarCoverageError(ValueError):
-    """Raised when requested session/window exceeds configured calendar spec coverage."""
 
 
 @dataclass(frozen=True)
@@ -206,7 +187,7 @@ class DrillSchedulerConfig:
 def _select_live_series_for_config(cfg: DrillSchedulerConfig) -> tuple:
     """Return the LIVE_SERIES bound to the validated config schema, never a fallback default."""
     if cfg.mode == "production":
-        _require_production_v2_identity(cfg.schema_version, cfg.chain_id)
+        require_production_identity(cfg.schema_version, cfg.chain_id)
     elif cfg.mode != "drill":
         raise DrillOnlyViolationError(f"unsupported_scheduler_mode:{cfg.mode!r}")
     series = _LIVE_SERIES_BY_SCHEMA_VERSION.get(cfg.schema_version)
@@ -304,7 +285,7 @@ def load_production_scheduler_config(config_path: str | Path | None = None) -> D
         raise ValueError("Production scheduler configuration JSON must be an object")
     if raw.get("mode") != "production":
         raise DrillOnlyViolationError("Production scheduler config MUST specify mode='production'")
-    _require_production_v2_identity(raw.get("schema_version"), raw.get("chain_id"))
+    require_production_identity(raw.get("schema_version"), raw.get("chain_id"))
     clk01_active = _require_strict_bool(raw, "clk01_active")
     production_chain_locked = _require_strict_bool(raw, "production_chain_locked")
     production_mode_forbidden = _require_strict_bool(raw, "production_mode_forbidden", default=False)
@@ -318,10 +299,7 @@ def load_production_scheduler_config(config_path: str | Path | None = None) -> D
         raise ValueError(
             f"Production config must pin fuse_engine_hash={PINNED_FUSE_ENGINE_HASH!r}, got {raw.get('fuse_engine_hash')!r}"
         )
-    if raw.get("calendar_version") != "csa22-v2" or raw.get("calendar_spec_digest") != PINNED_CSA22_V2_DIGEST:
-        raise CalendarCoverageError(
-            "Production config must pin calendar_version='csa22-v2' and csa22-v2 spec_digest"
-        )
+    require_chain_calendar(raw["chain_id"], raw.get("calendar_version"), raw.get("calendar_spec_digest"))
     validated_times: dict[str, str] = {}
     for time_key in (
         "decision_instant_et",
@@ -2148,18 +2126,12 @@ def run_production_cycle(
     cfg = config if config is not None else load_production_scheduler_config(config_path)
     if cfg.mode != "production":
         raise DrillOnlyViolationError("run_production_cycle requires mode='production'")
-    _require_production_v2_identity(cfg.schema_version, cfg.chain_id)
+    require_production_identity(cfg.schema_version, cfg.chain_id)
     if cfg.production_mode_forbidden is not False:
         raise DrillOnlyViolationError(
             "run_production_cycle requires production_mode_forbidden=false"
         )
-    if (
-        cfg.calendar_version != "csa22-v2"
-        or cfg.calendar_spec_digest != PINNED_CSA22_V2_DIGEST
-    ):
-        raise CalendarCoverageError(
-            "run_production_cycle requires calendar_version='csa22-v2' and pinned calendar_spec_digest"
-        )
+    require_chain_calendar(cfg.chain_id, cfg.calendar_version, cfg.calendar_spec_digest)
     if cfg.production_chain_locked is not False or not cfg.clk01_active:
         raise ProductionChainLockedError(
             "Production chain is locked pending OA-SH2-2 sign-off; 0 production appends permitted"
@@ -2268,7 +2240,7 @@ def _execute_cycle_with_config(
 ) -> dict:
 
     if cfg.mode == "production":
-        _require_production_v2_identity(cfg.schema_version, cfg.chain_id)
+        require_production_identity(cfg.schema_version, cfg.chain_id)
     live_series = _select_live_series_for_config(cfg)
     root = Path(data_dir)
     ledger_dir = root / "ledger"
