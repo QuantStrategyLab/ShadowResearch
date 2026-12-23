@@ -6,7 +6,7 @@ Subcommands
             Writes t0-ledger.json ONCE (refuses to overwrite). The committed t0-ledger.json is frozen: never regenerate it.
   run       [--date YYYY-MM-DD] [--source yfinance|csv:<dir>] [--ledger-dir DIR]
             Backfill every missing session since T0 (flagged backfilled=true, point-in-time fields NA), then record --date (default today).
-            Idempotent per (date, ticker); rows with fetch_failed=true are re-fetched by the next run. Exit code 1 if any fetch failed or returned nothing (errors are also written to errors.log).
+            Idempotent per (date, ticker); rows with fetch_failed=true are re-fetched by the next run. Exit code 1 if any fetch failed or returned nothing (errors are also written to errors.log), except a late ticker on its first day.
   record    Same as run for a single date, without backfill.
   tokenized-weekly / status / selftest   as before.
 Outputs (append-only CSV, normally on branch data/forward-lanes): ledger/daily_<lane>.csv, ledger/tokenized_weekly.csv, ledger/errors.log
@@ -35,6 +35,8 @@ def default_session_date(now=None):
         now_utc = now_utc.replace(tzinfo=dt.timezone.utc)
     now_et = now_utc.astimezone(MARKET_TZ)
     return now_et.date() - dt.timedelta(days=1) if now_et.time() < MARKET_CLOSE_CUTOFF else now_et.date()
+# Yahoo publishes the finished UTC day of these tickers hours late. The next run backfills it and fails if it is still absent.
+LATE_TICKERS = frozenset({"BTC-USD"})
 # Fields that only exist at the moment of the session (never reconstructed after the fact).
 POINT_IN_TIME = ("nav", "premium_discount_pct", "expense_ratio", "bid_ask_spread_proxy_close", "btc_spot_ref", "weekend_btc_move_vs_next_open_gap")
 
@@ -140,6 +142,15 @@ def log_error(ledger, msg):
     with open(os.path.join(ledger, "errors.log"), "a") as fh: fh.write(msg + "\n")
 
 
+def fetch_logged(fetch, ticker, day, backfilled, ledger, lane):
+    """Return (row or None, late). Every missing row is logged. Late means empty, without an error, on a late ticker's first day."""
+    try: row = fetch(ticker, day, backfilled)
+    except Exception as e: log_error(ledger, f"{day} {lane} {ticker} {type(e).__name__}"); return None, False
+    late = row is None and ticker in LATE_TICKERS and not backfilled
+    if row is None: log_error(ledger, f"{day} {lane} {ticker} " + ("not published yet" if late else "no data"))
+    return row, late
+
+
 def write_session(day, fetch, t0h, ledger, backfilled):
     """Append the missing (date, ticker) rows of one session to every lane CSV. Returns the number of failed fetches."""
     failures = 0
@@ -151,12 +162,9 @@ def write_session(day, fetch, t0h, ledger, backfilled):
             if new: w.writerow(cols)
             for t in spec["tickers"]:
                 if (day.isoformat(), t) in done: continue
-                try: row = fetch(t, day, backfilled)
-                except Exception as e: log_error(ledger, f"{day} {lane} {t} {type(e).__name__}"); row = None
-                else:
-                    if row is None: log_error(ledger, f"{day} {lane} {t} no data")
+                row, late = fetch_logged(fetch, t, day, backfilled, ledger, lane)
                 failed = row is None
-                failures += failed
+                failures += failed and not late
                 if failed and (day.isoformat(), t) in seen: continue  # earlier failed row already on record; retry failed again
                 row = row or {}
                 vals = ["NA" if (backfilled and k in POINT_IN_TIME) else row.get(k, "NA") for k in spec["fields"]]
