@@ -54,7 +54,9 @@ class ObservationTests(unittest.TestCase):
     def test_two_sessions_half_day_holiday_and_duplicate(self):
         self.assertEqual(self.observe(23, 14), "not_due")
         self.assertEqual(self.observe(23, 17), "observed")
-        self.assertEqual(self.observe(24, 14), "observed")
+        # Tiingo publishes late on half days too, so the early slot must neither run nor leave a miss.
+        self.assertEqual(self.observe(24, 14), "not_due")
+        self.assertEqual(self.observe(24, 17), "observed")
         self.assertEqual(self.observe(24, 17), "already_observed")
         self.assertEqual(self.observe(25, 17), "closed")
         self.assertEqual(len(self.store), 5)
@@ -77,7 +79,7 @@ class ObservationTests(unittest.TestCase):
             with self.assertRaises(TimeoutError):
                 self.observe(23, 17)
             self.fetch.assert_not_called()
-            self.assertEqual(self.observe(24, 14), "observed")
+            self.assertEqual(self.observe(24, 17), "observed")
             self.assertEqual(self.observe(28, 17), "observed")
             self.assertEqual(self.observe(29, 17), "window_ended")
             self.assertEqual(self.fetch.call_count, 2)
@@ -103,7 +105,7 @@ class ObservationTests(unittest.TestCase):
                 genesis["identity"][field] = "b"*64
                 with patch.dict(self.store, {("heads", "genesis.json"): json.dumps(genesis).encode()}):
                     with self.assertRaisesRegex(ValueError, "identity mismatch"):
-                        self.observe(24, 14)
+                        self.observe(24, 17)
                     self.fetch.assert_not_called()
                     self.assertEqual(len(self.store), 1)
 
@@ -117,7 +119,7 @@ class ObservationTests(unittest.TestCase):
                 with (package / "v2_feeder.py").open("a") as source:
                     source.write("\nchanged = True\n")
                 with self.assertRaisesRegex(ValueError, "identity mismatch"):
-                    self.observe(24, 14)  # Otherwise records a miss for the 23rd.
+                    self.observe(24, 17)  # Otherwise records a miss for the 23rd.
         self.fetch.assert_not_called()
         self.assertEqual(len(self.store), 1)
 
@@ -134,7 +136,7 @@ class ObservationTests(unittest.TestCase):
         self.fetch.side_effect = RuntimeError("private provider details")
         out = StringIO()
         with redirect_stdout(out), self.assertRaises(RuntimeError):
-            self.observe(24, 14)
+            self.observe(24, 17)
         failure = json.loads(out.getvalue())
         self.assertEqual(failure["session_date"], "2026-12-24")
         self.assertEqual((failure["stage"], failure["reason"]), ("fetch", "fetch_failed"))
@@ -150,10 +152,10 @@ class ObservationTests(unittest.TestCase):
         self.observe(23, 17)
         with patch.dict(os.environ, V2_IMAGE_DIGEST="b"*64):
             with self.assertRaises(ValueError):
-                self.observe(24, 14)
+                self.observe(24, 17)
         self.store["data", "2026-12-23.zip"] = b"changed"
         with self.assertRaises(ValueError):
-            self.observe(24, 14)
+            self.observe(24, 17)
         self.assertEqual(len(self.store), 3)
 
     def test_cutoff_before_publication(self):

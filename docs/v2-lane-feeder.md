@@ -133,15 +133,17 @@ and sorted.
 
 ## Scheduled forward observations
 
-**Status and start gate.** The job is not deployed and its clock has not started. Do not deploy or create genesis until the month-end prior fix is merged, live and replay consistency is verified, the frozen identity is confirmed, and the Owner gives explicit start authorization.
+**Start gate.** Do not deploy or create genesis without explicit Owner authorization.
+
+**Calendar year.** The image carries the calendars it was built with, and their digest is part of the frozen identity. A lane cannot cross into a year its image does not cover: it fails with `calendar_failed` or `genesis_failed` and records nothing. A new calendar therefore needs a new image, new empty buckets and a new genesis. The 2027 calendar has 251 sessions from 2027-01-04, so a lane that starts there can miss one.
 
 Build `deploy/cloudrun/v2-s4.Dockerfile` from the repository root. Run a
-single-task job with retries disabled on `30 14,17 * * 1-5` in
+single-task job with retries disabled on `30 17 * * 1-5` in
 `America/New_York`. The independent `config/v2-s4-scheduler.json` selects
-14:30–15:00 on half days and 17:30–18:00 on regular sessions. Holidays
-and the early trigger on a regular session do nothing. The late trigger on
-a half day verifies the committed observation. A missed deadline fails
-without backfill. Retire the schedule after 250 verified observations.
+17:30–18:00 on regular sessions and half days, because Tiingo publishes
+end-of-day closes late on both. Holidays and earlier triggers do nothing. A
+missed deadline fails without backfill. Retire the schedule after 250
+verified observations.
 
 Bind the existing Tiingo secret as `TIINGO_API_KEY`. Set `V2_IMAGE_DIGEST`
 to the deployed image SHA-256 in hex, `V2_DATA_BUCKET` and `V2_HEAD_BUCKET`
