@@ -93,9 +93,9 @@ class V2S4GenesisTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "must equal the next scheduled XNYS session"):
             gen.validate_genesis_start("2026-12-14", self.calendar, now=after_regular)
 
-        # Half-day 2026-12-24 before 14:30 ET -> 2026-12-24; after 14:30 ET -> skips Christmas & weekend to 2026-12-28.
-        before_half = datetime(2026, 12, 24, 14, 0, tzinfo=_ET).astimezone(timezone.utc)
-        after_half = datetime(2026, 12, 24, 14, 35, tzinfo=_ET).astimezone(timezone.utc)
+        # Half-day 2026-12-24 before 17:30 ET -> 2026-12-24; after 17:30 ET -> skips Christmas & weekend to 2026-12-28.
+        before_half = datetime(2026, 12, 24, 17, 0, tzinfo=_ET).astimezone(timezone.utc)
+        after_half = datetime(2026, 12, 24, 17, 35, tzinfo=_ET).astimezone(timezone.utc)
         self.assertEqual(gen.resolve_next_scheduled_session(self.calendar, now=before_half), "2026-12-24")
         self.assertEqual(gen.resolve_next_scheduled_session(self.calendar, now=after_half), "2026-12-28")
 
