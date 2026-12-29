@@ -687,7 +687,8 @@ class SchedulerTest(unittest.TestCase):
             }
             from shadow.feeder import expected_prior_sofr_business_day
 
-            sofr_eff = expected_prior_sofr_business_day(ny_date_str)
+            # The run below reads the synthetic calendar, which has no holidays, so the mock must use it too.
+            sofr_eff = expected_prior_sofr_business_day(ny_date_str, calendar_spec=load_spec(synth_spec_dir))
 
             def _sleep_transport(url: str, headers: Mapping[str, str]) -> tuple[int, bytes]:
                 if "/daily/" in url:
