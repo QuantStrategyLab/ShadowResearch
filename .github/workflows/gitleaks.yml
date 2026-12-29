@@ -32,7 +32,7 @@ jobs:
         with:
           repository: QuantStrategyLab/.github
           # Pin the helper commit; changes to helpers require an explicit pin update.
-          ref: 0da4da68433b803cda17d3f84e29875a94a32273
+          ref: 8aab9bd086d762a84e1ea10674c0f598ada1b49c
           persist-credentials: false
           path: secret-scan-tools
       - name: Install checksum-verified Gitleaks
