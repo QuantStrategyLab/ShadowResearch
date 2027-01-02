@@ -74,3 +74,14 @@ jobs:
           path: ${{ runner.temp }}/gitleaks-summary/summary.json
           if-no-files-found: error
           retention-days: 3
+      - name: Check out the pull request for the structural checks
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Structural checks
+        if: github.event_name == 'pull_request'
+        uses: CodeGovernanceLab/PrGovernance/pr-governance@006fef89b608e74da434e9f1b3838d2113fb4558 # v3.15.0
+        with:
+          mode: ratchet
